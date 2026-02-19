@@ -1,0 +1,5 @@
+(executable
+ (name main)
+ (public_name perdoc)
+ (libraries eio eio_main eio_posix sqlite3 cmdliner yojson mirage-crypto mirage-crypto-rng hex str)
+ (modules main cli common crypt extract_text inverted_index urandom))

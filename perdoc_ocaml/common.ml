@@ -1,0 +1,384 @@
+(* Core module for perdoc - OCaml version with stdlib only *)
+
+open Sqlite3
+
+(* Types *)
+type document = {
+  id : int;
+  created_at : string;
+  filename : string;
+  mimetype : string;
+  binary : string;
+  key : string;
+}
+
+type language = French | English
+
+(* Database helper functions *)
+let db_exec_query (db : db) query params =
+  let stmt = prepare db query in
+  let _ = bind_values stmt (Array.to_list params) in
+  let results = ref [] in
+  while step stmt = Sqlite3.Rc.ROW do
+    results := row_data stmt :: !results
+  done;
+  let _ = finalize stmt in
+  List.rev !results
+
+let db_exec_update (db : db) query params =
+  let stmt = prepare db query in
+  let _ = bind_values stmt (Array.to_list params) in
+  let _ = step stmt in
+  let changes = changes db in
+  let _ = finalize stmt in
+  changes
+
+(* Database operations *)
+let insert_document db filename master_key =
+  let ic = open_in_bin filename in
+  let content =
+    let len = in_channel_length ic in
+    let buf = Bytes.create len in
+    really_input ic buf 0 len;
+    close_in ic;
+    Bytes.to_string buf
+  in
+
+  let sha256 = Digest.string content |> Digest.to_hex in
+
+  let existing = db_exec_query db "SELECT id FROM document WHERE sha256 = ?" [| Data.TEXT sha256 |] in
+  match existing with
+  | [] ->
+      let guess_mime_from_extension filename =
+        let ext =
+          try
+            let dot = String.rindex filename '.' in
+            String.sub filename (dot + 1) (String.length filename - dot - 1)
+          with Not_found -> ""
+        in
+        match String.lowercase_ascii ext with
+        | "txt"          -> "text/plain"
+        | "html"         -> "text/html"
+        | "jpg" | "jpeg" -> "image/jpeg"
+        | "png"          -> "image/png"
+        | "pdf"          -> "application/pdf"
+        | "json"         -> "application/json"
+        | _              -> "application/octet-stream"
+      in
+      let mime_via_file filename =
+        try
+          let cmd = Printf.sprintf "file --brief --mime-type %s" (Filename.quote filename) in
+          let ic = Unix.open_process_in cmd in
+          let result =
+            try
+              let line = input_line ic in
+              let _ = Unix.close_process_in ic in
+              String.trim line
+            with End_of_file ->
+              let _ = Unix.close_process_in ic in
+              ""
+          in
+          if String.length result > 0 then Some result else None
+        with _ -> None
+      in
+      let file_cmd_available =
+        try
+          let ic = Unix.open_process_in "command -v file" in
+          let line = try input_line ic with End_of_file -> "" in
+          let _ = Unix.close_process_in ic in
+          String.length (String.trim line) > 0
+        with _ -> false
+      in
+      let mimetype =
+        if file_cmd_available then
+          match mime_via_file filename with
+          | Some m -> m
+          | None   -> guess_mime_from_extension filename
+        else
+          guess_mime_from_extension filename
+      in
+
+      let _ = Crypt.use_dev_urandom () in
+      let document_key = Mirage_crypto_rng.generate 32 in
+
+      let cipher = Mirage_crypto.AES.GCM.of_secret document_key in
+      let nonce = Mirage_crypto_rng.generate 12 in
+      let encrypted_binary = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce content in
+      let encrypted_content = nonce ^ encrypted_binary in
+
+      let master_cipher = Mirage_crypto.AES.GCM.of_secret master_key in
+      let master_nonce = Mirage_crypto_rng.generate 12 in
+      let encrypted_key = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:master_cipher ~nonce:master_nonce document_key in
+      let encrypted_key_with_nonce = master_nonce ^ encrypted_key in
+
+      let _ = db_exec_update db
+        "INSERT INTO document(sha256, binary, filename, mime_type, content_length, key)
+         VALUES(?, ?, ?, ?, ?, ?)"
+        [| Data.TEXT sha256; Data.TEXT encrypted_content; Data.TEXT filename;
+           Data.TEXT mimetype; Data.INT (Int64.of_int (String.length content)); Data.TEXT encrypted_key_with_nonce |]
+      in
+      let id = last_insert_rowid db |> Int64.to_int in
+
+      let text = Extract_text.extract_text filename French in
+      let words = Inverted_index.stem_text text French in
+
+      List.iter (fun (word, positions) ->
+        if String.length word > 1 then
+          let positions_json = Yojson.Safe.to_string (`List (List.map (fun p -> `Int p) positions)) in
+          ignore (db_exec_update db
+            "INSERT INTO document_inverted_index(document_id, word, positions)
+             VALUES(?, ?, ?)"
+            [| Data.INT (Int64.of_int id); Data.TEXT word; Data.TEXT positions_json |])
+      ) words;
+
+      `New id
+  | row :: _ ->
+      row.(0) |> Data.to_int |> function
+      | Some id -> `Existing id
+      | None -> failwith "Erreur de conversion SQL"
+
+let decrypt_binary doc master_key =
+  let nonce = String.sub doc.key 0 12 in
+  let encrypted_key = String.sub doc.key 12 (String.length doc.key - 12) in
+  let master_key_conv = Mirage_crypto.AES.GCM.of_secret master_key in
+  match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:master_key_conv ~nonce encrypted_key with
+  | Some key ->
+      let cipher = Mirage_crypto.AES.GCM.of_secret key in
+      let nonce = String.sub doc.binary 0 12 in
+      let encrypted_binary = String.sub doc.binary 12 (String.length doc.binary - 12) in
+      (match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:cipher ~nonce encrypted_binary with
+       | Some binary -> Ok binary
+       | None -> Error "Erreur de déchiffrement")
+  | None -> Error "Erreur de déchiffrement"
+
+let get_or_create_tag_key db master_key =
+  let result = db_exec_query db "SELECT value FROM setting WHERE name = 'tag_key'" [||] in
+  match result with
+  | [] ->
+      let _ = Crypt.use_dev_urandom () in
+      let key = Mirage_crypto_rng.generate 32 in
+      let cipher = Mirage_crypto.AES.GCM.of_secret master_key in
+      let nonce = Mirage_crypto_rng.generate 12 in
+      let encrypted_key = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce key in
+      let encrypted_key_with_nonce = nonce ^ encrypted_key in
+      ignore (db_exec_update db "INSERT INTO setting(name, value) VALUES('tag_key', ?)" [| Data.TEXT encrypted_key_with_nonce |]);
+      key
+  | row :: _ ->
+    (match row.(0) |> Data.to_string with
+     | None -> failwith "Erreur de conversion SQL"
+     | Some encrypted_key_with_nonce ->
+       let nonce = String.sub encrypted_key_with_nonce 0 12 in
+       let encrypted_key = String.sub encrypted_key_with_nonce 12 (String.length encrypted_key_with_nonce - 12) in
+       let master_key_conv = Mirage_crypto.AES.GCM.of_secret master_key in
+       (match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:master_key_conv ~nonce encrypted_key with
+        | Some key -> key
+        | None -> failwith "Erreur de déchiffrement"))
+  | exception _ -> failwith "Erreur de conversion SQL"
+
+let add_tag db tag master_key =
+  let tag_key = get_or_create_tag_key db master_key in
+  let cipher = Mirage_crypto.AES.GCM.of_secret tag_key in
+  let nonce = Mirage_crypto_rng.generate 12 in
+  let encrypted_tag = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce tag in
+  let encrypted_tag_with_nonce = nonce ^ encrypted_tag in
+  let _ = db_exec_update db "INSERT INTO tag(name) VALUES(?) ON CONFLICT DO NOTHING" [| Data.TEXT encrypted_tag_with_nonce |] in
+  let result = db_exec_query db "SELECT id FROM tag WHERE name = ?" [| Data.TEXT encrypted_tag_with_nonce |] in
+  match result with
+  | [] -> None
+  | row :: _ -> row.(0) |> Data.to_int
+  | exception _ -> None
+
+let add_tag_to_document db document_id tag master_key =
+  match add_tag db tag master_key with
+  | Some tag_id ->
+      ignore (db_exec_update db "INSERT INTO tag_document(tag_id, document_id) VALUES(?, ?)"
+        [| Data.INT (Int64.of_int tag_id); Data.INT (Int64.of_int document_id) |])
+  | None -> ()
+
+let update_date_to_document db document_id (date : string) =
+  ignore (db_exec_update db "UPDATE document SET user_date = ? WHERE id = ?"
+    [| Data.TEXT date; Data.INT (Int64.of_int document_id) |])
+
+let search_documents db _search_text date mime filename tags master_key : document list =
+  let query = ref "SELECT d.id, d.created_at, d.filename, d.mime_type FROM document AS d" in
+  let params = ref [] in
+  let where_clause = ref false in
+
+  let add_condition ?(check_where = true) cond param =
+    params := param :: !params;
+    if check_where && not !where_clause then begin
+      where_clause := true;
+      query := !query ^ " WHERE " ^ cond;
+    end else
+      query := !query ^ " AND " ^ cond;
+  in
+
+  let add_join table cond =
+    query := !query ^ " JOIN " ^ table ^ " ON " ^ cond
+  in
+
+  if tags <> [] then
+    begin
+      match master_key with
+      | None -> failwith "No master key provided"
+      | Some master_key ->
+        let tag_key = get_or_create_tag_key db master_key in
+        add_join "tag_document AS td" "td.document_id = d.id";
+        add_join "tag AS t" "t.id = td.tag_id";
+        List.iter (fun tag ->
+            let _ = Crypt.use_dev_urandom () in
+            let cipher = Mirage_crypto.AES.GCM.of_secret tag_key in
+            let nonce = Mirage_crypto_rng.generate 12 in
+            let encrypted_tag = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce tag in
+            let encrypted_tag_with_nonce = nonce ^ encrypted_tag in
+            add_condition "t.name = ?" (Data.BLOB encrypted_tag_with_nonce) ~check_where:false
+          ) tags;
+    end;
+
+  (match filename with
+   | Some f -> add_condition "d.filename = ?" (Data.TEXT f)
+   | None -> ());
+
+  (match mime with
+   | Some m -> add_condition "d.mime_type = ?" (Data.TEXT m)
+   | None -> ());
+
+  (match date with
+   | Some d -> add_condition "date(d.user_date) = date(?)" (Data.TEXT d)
+   | None -> ());
+
+  let results = db_exec_query db !query (Array.of_list (List.rev !params)) in
+
+  List.map (fun row ->
+    {
+      id = (match row.(0) |> Data.to_int with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+      created_at = (match row.(1) |> Data.to_string with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+      filename = (match row.(2) |> Data.to_string with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+      mimetype = (match row.(3) |> Data.to_string with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+      binary = "";
+      key = "";
+    }
+  ) results
+
+let get_document db document_id : document option =
+  let results = db_exec_query db
+    "SELECT filename, created_at, mime_type, binary, key FROM document WHERE id = ?"
+    [| Data.INT (Int64.of_int document_id) |]
+  in
+  match results with
+  | [] -> None
+  | row :: _ ->
+      Some {
+        id = document_id;
+        created_at = (match row.(1) |> Data.to_string with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        filename = (match row.(0) |> Data.to_string with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        mimetype = (match row.(2) |> Data.to_string with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        binary = (match row.(3) |> Data.to_string with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        key = (match row.(4) |> Data.to_string with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+      }
+  | exception _ -> None
+
+let create_database_schema db =
+  let queries = [
+    "CREATE TABLE IF NOT EXISTS document(
+      id integer PRIMARY KEY,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      user_date TIMESTAMP,
+      sha256 bytes UNIQUE,
+      binary bytes,
+      filename string,
+      mime_type string,
+      content_length integer,
+      key bytes
+    );";
+    "CREATE TABLE IF NOT EXISTS tag(id integer PRIMARY KEY, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, name bytes UNIQUE);";
+    "CREATE TABLE IF NOT EXISTS tag_document(tag_id int, document_id int, UNIQUE(tag_id, document_id));";
+    "CREATE TABLE IF NOT EXISTS language(id integer PRIMARY KEY, name string UNIQUE);";
+    "CREATE TABLE IF NOT EXISTS document_inverted_index(document_id int, word string, positions bytes, UNIQUE(document_id, word));";
+    "CREATE TABLE IF NOT EXISTS consult_executable(mime_type string UNIQUE, executable string);";
+    "CREATE TABLE IF NOT EXISTS setting(name string UNIQUE, value bytes);"
+  ] in
+  List.iter (fun query ->
+      ignore (db_exec_update db query [||])
+    ) queries
+
+let process_adding_file db filename tags master_key =
+  let result = insert_document db filename master_key in
+  let id = match result with
+    | `New id -> id
+    | `Existing id -> id
+  in
+  List.iter (fun tag ->
+      add_tag_to_document db id tag master_key
+    ) tags;
+  match result with
+  | `New _     -> Printf.printf "Inserted document %s\n" filename
+  | `Existing _ -> Printf.printf "Document %s already exists (ID: %d)\n" filename id
+
+let consult_document db doc master_key =
+  let results = db_exec_query db
+    "SELECT executable FROM consult_executable WHERE mime_type = ?"
+    [| Data.TEXT doc.mimetype |]
+  in
+  let executable = match results with
+    | [] -> None
+    | row :: _ -> row.(0) |> Data.to_string
+  in
+  let command, args = match executable with
+    | Some exe -> (exe, [])
+    | None ->
+        let os_type = Sys.os_type in
+        if os_type = "Win32" || os_type = "Cygwin" then
+          ("cmd", ["/C"; "start"])
+        else if os_type = "Unix" then
+          let is_mac =
+            try
+              let ic = Unix.open_process_in "uname -s" in
+              let line = try input_line ic with End_of_file -> "" in
+              let _ = Unix.close_process_in ic in
+              String.length line >= 6 && String.sub line 0 6 = "Darwin"
+            with _ -> false
+          in
+          if is_mac then ("open", ["-n"])
+          else ("xdg-open", [])
+        else
+          ("xdg-open", [])
+  in
+  let temp_file = Filename.temp_file "perdoc" "tmp" in
+  match decrypt_binary doc master_key with
+  | Ok binary ->
+      let oc = open_out_bin temp_file in
+      output_string oc binary;
+      close_out oc;
+      let full_args = Array.of_list (command :: args @ [temp_file]) in
+      let pid = Unix.open_process_args full_args.(0) full_args in
+      let _ = Unix.close_process pid in
+      if command <> "xdg-open" then
+        (try Unix.unlink temp_file with Unix.Unix_error _ -> ())
+      else
+        Printf.printf "Remove %s yourself\n" temp_file;
+      Ok ()
+  | Error e -> Error e
+
+let check_date (date : string) =
+  let re = Str.regexp "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" in
+  if not (Str.string_match re date 0) then
+    failwith "Date mauvais format"

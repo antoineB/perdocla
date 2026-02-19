@@ -1,0 +1,296 @@
+(* CLI module for perdoc - OCaml version with stdlib only *)
+
+open Cmdliner
+
+(* Types for commands *)
+type sub_command_runner = Sqlite3.db -> (unit, string) result
+
+type list_command = {
+  search : string option;
+  date : string option;
+  mime : string option;
+  filename : string option;
+  tags : string list;
+  key : string option;
+}
+
+type add_command = {
+  tags : string option;
+  filename : string;
+  key : string;
+}
+
+type get_command = {
+  id : int;
+  tags : string option;
+  date : string option;
+  output : string option;
+  consult : bool;
+  key : string;
+}
+
+(* List command implementation *)
+let run_list_command (db : Sqlite3.db) (cmd : list_command) =
+  let tags = List.map String.trim cmd.tags in
+  let documents = Common.search_documents db cmd.search cmd.date cmd.mime cmd.filename tags cmd.key in
+  List.iter (fun doc ->
+    Printf.printf "%d: %s (%s)\n" doc.Common.id doc.filename doc.created_at
+  ) documents
+
+(* Add command implementation *)
+let rec add_command_walk_tree db filename tags master_key =
+  let stat = Unix.stat filename in
+  if stat.Unix.st_kind = Unix.S_DIR then
+    let filename =
+      if String.length filename > 0 && filename.[String.length filename - 1] = '/' then
+        String.sub filename 0 (String.length filename - 1)
+      else filename
+    in
+    if Filename.basename filename = ".git" then
+      Ok ()
+    else begin
+      let entries = Sys.readdir filename in
+      let results = Array.to_list (Array.map (fun subfile ->
+        add_command_walk_tree db (Filename.concat filename subfile) tags master_key
+      ) entries) in
+      let errors = List.filter_map (function Ok _ -> None | Error e -> Some e) results in
+      if errors <> [] then
+        Error (String.concat "; " errors)
+      else
+        Ok ()
+    end
+  else begin
+    let _ = Common.process_adding_file db filename tags master_key in
+    Ok ()
+  end
+
+let run_add_command db (cmd : add_command) =
+  add_command_walk_tree db cmd.filename
+    (match cmd.tags with Some t -> String.split_on_char ',' t | None -> [])
+    cmd.key
+
+(* Get command implementation *)
+let run_get_command db (cmd : get_command) =
+  let doc = Common.get_document db cmd.id in
+  match doc with
+  | None -> Printf.printf "No document with this id\n"; Ok ()
+  | Some doc ->
+    Printf.printf "%d: %s (%s)\n" doc.Common.id doc.Common.filename doc.Common.created_at;
+
+    (* Handle tags *)
+    (match cmd.tags with
+     | Some tags ->
+       let split_tags = String.split_on_char ',' tags in
+       List.iter (fun tag -> Common.add_tag_to_document db doc.id tag cmd.key) split_tags
+     | None -> ());
+
+    (* Handle date *)
+    (match cmd.date with
+     | Some date_str ->
+       let _ = Common.check_date date_str in
+       Common.update_date_to_document db doc.Common.id date_str
+     | None -> ());
+
+    (* Handle output *)
+    (match cmd.output with
+     | Some output_file ->
+       (match Common.decrypt_binary doc cmd.key with
+        | Ok content ->
+          let oc = open_out_bin output_file in
+          output_string oc content;
+          close_out oc
+        | Error msg -> Printf.eprintf "Error decrypting file: %s\n" msg)
+     | None -> ());
+
+    (* Handle consult *)
+    if cmd.consult then
+      Common.consult_document db doc cmd.key
+    else
+      Ok ()
+
+(* Database connection *)
+let get_connection db_name =
+  if db_name = "" then
+    Sqlite3.db_open (Sys.getenv "HOME" ^ "perdocal.db")
+  else
+    Sqlite3.db_open db_name
+
+(* Main CLI setup *)
+let setup_cli () =
+  let db_arg =
+    let doc = "Database file path" in
+    Arg.(value & opt (some string) None & info ["db"] ~docv:"DB_FILE" ~doc)
+  in
+
+  let read_crypt_key key_filename =
+    let key_exists =
+      try let _ = Unix.stat key_filename in true
+      with Unix.Unix_error _ -> false
+    in
+    if not key_exists then
+      failwith "key filename doesn't exists"
+    else
+      match Crypt.read_key_file key_filename with
+      | Ok key -> key
+      | Error msg -> failwith (Printf.sprintf "Error reading key: %s\n" msg)
+  in
+
+  let list_cmd =
+    let search   = Arg.(value & opt (some string) None & info ["search"]   ~docv:"SEARCH"   ~doc:"Search text") in
+    let date     = Arg.(value & opt (some string) None & info ["date"]     ~docv:"DATE"     ~doc:"Date of documents") in
+    let mime     = Arg.(value & opt (some string) None & info ["mime"]     ~docv:"MIME"     ~doc:"Mime type of the documents") in
+    let filename = Arg.(value & opt (some string) None & info ["filename"] ~docv:"FILENAME" ~doc:"Filename of the document") in
+    let tags     = Arg.(value & opt (some string) None & info ["tags"]     ~docv:"TAGS"     ~doc:"Tags of the filename") in
+    let key_filename = Arg.(value & opt (some string) None & info ["key"]  ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
+
+    let term = Term.(const (fun search date mime filename tags db_opt key_filename ->
+        if (tags = None && key_filename <> None) || (tags <> None && key_filename = None) then
+          failwith "tags and key must be used together";
+        let db = match db_opt with
+          | Some db -> db
+          | None -> failwith "Database file path is required"
+        in
+        let master_key = Option.map read_crypt_key key_filename in
+        let cmd = {
+          search; date; mime; filename;
+          key = master_key;
+          tags = (match tags with Some t -> String.split_on_char ',' t | None -> []);
+        } in
+        let db_conn = get_connection db in
+        run_list_command db_conn cmd;
+        0
+      ) $ search $ date $ mime $ filename $ tags $ db_arg $ key_filename)
+    in
+    Cmd.v (Cmd.info "list" ~doc:"List documents") term
+  in
+
+  let add_cmd =
+    let tags     = Arg.(value & opt (some string) None & info ["tags"] ~docv:"TAGS" ~doc:"Tags to add to the filename") in
+    let filename = Arg.(required & pos 0 (some string) None & info [] ~docv:"FILENAME") in
+    let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE") in
+
+    let term = Term.(const (fun tags filename key_filename db_opt ->
+        let db = match db_opt with
+          | Some db -> db
+          | None -> failwith "Database file path is required"
+        in
+        let master_key = read_crypt_key key_filename in
+        let cmd = { tags; filename; key = master_key } in
+        let db_conn = get_connection db in
+        ignore (run_add_command db_conn cmd);
+        0
+      ) $ tags $ filename $ key_filename $ db_arg)
+    in
+    Cmd.v (Cmd.info "add" ~doc:"Add document") term
+  in
+
+  let get_cmd =
+    let id       = Arg.(required & pos 0 (some int) None & info [] ~docv:"ID") in
+    let tags     = Arg.(value & opt (some string) None & info ["tags"]   ~docv:"TAGS"   ~doc:"Tags to add to the document") in
+    let date     = Arg.(value & opt (some string) None & info ["date"]   ~docv:"DATE"   ~doc:"Date to add to the document") in
+    let output   = Arg.(value & opt (some string) None & info ["output"] ~docv:"OUTPUT" ~doc:"File where to write the content") in
+    let consult  = Arg.(value & flag & info ["consult"] ~doc:"Consult file using default program") in
+    let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
+
+    let term = Term.(const (fun id tags date output consult db_opt key_filename ->
+        let db = match db_opt with
+          | Some db -> db
+          | None -> failwith "Database file path is required"
+        in
+        let master_key = read_crypt_key key_filename in
+        let cmd = { id; tags; date; output; consult; key = master_key } in
+        let db_conn = get_connection db in
+        ignore (run_get_command db_conn cmd);
+        0
+      ) $ id $ tags $ date $ output $ consult $ db_arg $ key_filename)
+    in
+    Cmd.v (Cmd.info "get" ~doc:"Get document") term
+  in
+
+  let createdb_cmd =
+    let term = Term.(const (fun db_opt ->
+        let db = match db_opt with
+          | Some db -> db
+          | None -> failwith "Database file path is required"
+        in
+        let db_conn = get_connection db in
+        Common.create_database_schema db_conn;
+        0
+      ) $ db_arg)
+    in
+    Cmd.v (Cmd.info "createdb" ~doc:"Create database") term
+  in
+
+  let encrypt_cmd =
+    let key_filename    = Arg.(value & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from or if empty to write to") in
+    let output_filename = Arg.(required & pos 0 (some string) None & info [] ~docv:"OUTPUT_FILE") in
+
+    let term = Term.(const (fun key_filename output_filename db_opt ->
+        let db = match db_opt with
+          | Some db -> db
+          | None -> failwith "Database file path is required"
+        in
+        let _db_conn = get_connection db in
+        match key_filename with
+        | Some kf ->
+          let key_exists =
+            try let _ = Unix.stat kf in true
+            with Unix.Unix_error _ -> false
+          in
+          let key =
+            if key_exists then
+              match Crypt.read_key_file kf with
+              | Ok k -> k
+              | Error msg -> Printf.eprintf "Error reading key: %s\n" msg; exit 1
+            else
+              Crypt.generate_key kf
+          in
+          let content = Crypt.encrypt_file db key in
+          let oc = open_out_bin output_filename in
+          output_string oc content;
+          close_out oc;
+          0
+        | None ->
+          Printf.eprintf "The filename of the key is not set\n";
+          1
+      ) $ key_filename $ output_filename $ db_arg)
+    in
+    Cmd.v (Cmd.info "encrypt" ~doc:"Encrypt database") term
+  in
+
+  let decrypt_cmd =
+    let key_filename   = Arg.(required & pos 0 (some string) None & info [] ~docv:"KEY_FILE") in
+    let input_filename = Arg.(required & pos 1 (some string) None & info [] ~docv:"INPUT_FILE") in
+
+    let term = Term.(const (fun key_filename input_filename db_opt ->
+        let db = match db_opt with
+          | Some db -> db
+          | None -> failwith "Database file path is required"
+        in
+        match Crypt.read_key_file key_filename with
+        | Ok key ->
+          (match Crypt.decrypt_file input_filename key with
+           | Ok decrypted ->
+             let oc = open_out_bin db in
+             output_string oc decrypted;
+             close_out oc;
+             0
+           | Error msg ->
+             Printf.eprintf "Error decrypting file: %s\n" msg;
+             1)
+        | Error msg ->
+          Printf.eprintf "Error reading key: %s\n" msg;
+          1
+      ) $ key_filename $ input_filename $ db_arg)
+    in
+    Cmd.v (Cmd.info "decrypt" ~doc:"Decrypt database") term
+  in
+
+  [list_cmd; add_cmd; get_cmd; createdb_cmd; encrypt_cmd; decrypt_cmd]
+
+(* Main execution *)
+let exec () =
+  let cmds = setup_cli () in
+  match Cmd.eval' (Cmd.group (Cmd.info "perdoc") cmds) with
+  | 0 -> exit 0
+  | _ -> exit 1
