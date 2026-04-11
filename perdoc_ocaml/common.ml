@@ -34,7 +34,21 @@ let db_exec_update (db : db) query params =
   changes
 
 (* Database operations *)
-let insert_document db filename master_key =
+let get_or_create_index_salt db =
+  let result = db_exec_query db "SELECT value FROM setting WHERE name = 'index_salt'" [||] in
+  match result with
+  | [] ->
+      let _ = Crypt.use_dev_urandom () in
+      let salt = Mirage_crypto_rng.generate 32 in
+      ignore (db_exec_update db "INSERT INTO setting(name, value) VALUES('index_salt', ?)" [| Data.BLOB salt |]);
+      salt
+  | row :: _ ->
+    (match row.(0) |> Data.to_string with
+     | None -> failwith "Erreur de conversion SQL"
+     | Some salt -> salt)
+  | exception _ -> failwith "Erreur de conversion SQL"
+
+let insert_document db filename master_key no_index =
   let ic = open_in_bin filename in
   let content =
     let len = in_channel_length ic in
@@ -115,21 +129,25 @@ let insert_document db filename master_key =
         "INSERT INTO document(sha256, binary, filename, mime_type, content_length, key)
          VALUES(?, ?, ?, ?, ?, ?)"
         [| Data.TEXT sha256; Data.TEXT encrypted_content; Data.TEXT filename;
-           Data.TEXT mimetype; Data.INT (Int64.of_int (String.length content)); Data.TEXT encrypted_key_with_nonce |]
+           Data.TEXT mimetype; Data.INT (Int64.of_int (String.length content));
+           Data.TEXT encrypted_key_with_nonce |]
       in
       let id = last_insert_rowid db |> Int64.to_int in
 
-      let text = Extract_text.extract_text filename French in
-      let words = Inverted_index.stem_text text French in
-
-      List.iter (fun (word, positions) ->
-        if String.length word > 1 then
-          let positions_json = Yojson.Safe.to_string (`List (List.map (fun p -> `Int p) positions)) in
-          ignore (db_exec_update db
-            "INSERT INTO document_inverted_index(document_id, word, positions)
-             VALUES(?, ?, ?)"
-            [| Data.INT (Int64.of_int id); Data.TEXT word; Data.TEXT positions_json |])
-      ) words;
+      if not no_index then begin
+        let index_salt = get_or_create_index_salt db in
+        let text = Extract_text.extract_text filename French in
+        let words = Inverted_index.stem_text text French in
+        List.iter (fun (word, positions) ->
+          if String.length word > 1 then
+            let hmac_word = Digestif.SHA3_256.(to_raw_string (digest_string (index_salt ^ word))) in
+            let positions_json = Yojson.Safe.to_string (`List (List.map (fun p -> `Int p) positions)) in
+            ignore (db_exec_update db
+              "INSERT INTO document_inverted_index(document_id, word, positions)
+               VALUES(?, ?, ?)"
+              [| Data.INT (Int64.of_int id); Data.BLOB hmac_word; Data.TEXT positions_json |])
+        ) words
+      end;
 
       `New id
   | row :: _ ->
@@ -199,7 +217,7 @@ let update_date_to_document db document_id (date : string) =
   ignore (db_exec_update db "UPDATE document SET user_date = ? WHERE id = ?"
     [| Data.TEXT date; Data.INT (Int64.of_int document_id) |])
 
-let search_documents db _search_text date mime filename tags master_key : document list =
+let search_documents db search_text date mime filename tags master_key : document list =
   let query = ref "SELECT d.id, d.created_at, d.filename, d.mime_type FROM document AS d" in
   let params = ref [] in
   let where_clause = ref false in
@@ -247,9 +265,22 @@ let search_documents db _search_text date mime filename tags master_key : docume
    | Some d -> add_condition "date(d.user_date) = date(?)" (Data.TEXT d)
    | None -> ());
 
-  let results = db_exec_query db !query (Array.of_list (List.rev !params)) in
+  (match search_text with
+   | None -> ()
+   | Some text ->
+     let index_salt = get_or_create_index_salt db in
+     let stemmed = Inverted_index.stem_text text Inverted_index.French in
+     List.iter (fun (word, _) ->
+       let hashed_word = Digestif.SHA3_256.(to_raw_string (digest_string (index_salt ^ word))) in
+       add_condition
+         "EXISTS (SELECT 1 FROM document_inverted_index WHERE document_id = d.id AND word = ?)"
+         (Data.BLOB hashed_word)
+     ) stemmed);
+
+  let rows = db_exec_query db !query (Array.of_list (List.rev !params)) in
 
   List.map (fun row ->
+
     {
       id = (match row.(0) |> Data.to_int with
           | Some i -> i
@@ -266,7 +297,7 @@ let search_documents db _search_text date mime filename tags master_key : docume
       binary = "";
       key = "";
     }
-  ) results
+  ) rows
 
 let get_document db document_id : document option =
   let results = db_exec_query db
@@ -320,8 +351,8 @@ let create_database_schema db =
       ignore (db_exec_update db query [||])
     ) queries
 
-let process_adding_file db filename tags master_key =
-  let result = insert_document db filename master_key in
+let process_adding_file db filename tags master_key no_index =
+  let result = insert_document db filename master_key no_index in
   let id = match result with
     | `New id -> id
     | `Existing id -> id

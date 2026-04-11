@@ -34,7 +34,7 @@ tesseract-ocr-fra
 libtesseract-dev
 libleptonica-dev ??
 * DONE comment tokeniser un text stemmer français
-* TODO comment faire un index inversé sur sqlite
+* DONE comment faire un index inversé sur sqlite
 * DONE comment chiffré sqlite
 * DONE faire que user_date puisse être remplis par l'utilisateur
 * DONE pouvoir dans le cli créé une nouvelle base
@@ -43,13 +43,15 @@ libleptonica-dev ??
 - faire une table config dans la base de donnée qui contient l'application a lancer en fonction du type de fichier
 - rajouter une option -consult dans le cli
 * DONE pour résoudre le problème d'incompatibilité entre les jpeg utiliser mutool directement en process
-* TODO pourvoir refaire l'extraction de text d'un document
+* DONE pourvoir refaire l'extraction de text d'un document
 * DONE pouvoir ajouter un dossier
 * TODO gui
 * DONE ajouter tous les documents
-* TODO faire un meilleur log
+* TODO faire un meilleur log à l'utilisateur (exemple si le fichier qu'il essai d'ajouter n'existe pas)
 * DONE accepter une clé de 32 char
 * DONE il y a un problème jsonb_array peut avoir trop d'arguments
-* TODO ajouter des commentaires
-* TODO regarder les todo dans le code
-* TODO rajouter un vacuum à la fin de l'ajout de document (ou c'est une option dans les pragma)
+* TODO ajouter des meilleurs commentaires
+* DONE regarder les todo dans le code
+* +rajouter un vacuum à la fin de l'ajout de document (ou c'est une option dans les pragma)+
+* +supprimer la base de données (non chiffré) après chiffrement+
+* TODO il faut que le message d'erreur si --key n'est pas présent soit pas un erreur type stacktrace

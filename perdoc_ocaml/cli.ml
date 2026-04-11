@@ -18,6 +18,7 @@ type add_command = {
   tags : string option;
   filename : string;
   key : string;
+  no_index : bool;
 }
 
 type get_command = {
@@ -38,7 +39,7 @@ let run_list_command (db : Sqlite3.db) (cmd : list_command) =
   ) documents
 
 (* Add command implementation *)
-let rec add_command_walk_tree db filename tags master_key =
+let rec add_command_walk_tree db filename tags master_key no_index =
   let stat = Unix.stat filename in
   if stat.Unix.st_kind = Unix.S_DIR then
     let filename =
@@ -51,7 +52,7 @@ let rec add_command_walk_tree db filename tags master_key =
     else begin
       let entries = Sys.readdir filename in
       let results = Array.to_list (Array.map (fun subfile ->
-        add_command_walk_tree db (Filename.concat filename subfile) tags master_key
+        add_command_walk_tree db (Filename.concat filename subfile) tags master_key no_index
       ) entries) in
       let errors = List.filter_map (function Ok _ -> None | Error e -> Some e) results in
       if errors <> [] then
@@ -60,7 +61,7 @@ let rec add_command_walk_tree db filename tags master_key =
         Ok ()
     end
   else begin
-    let _ = Common.process_adding_file db filename tags master_key in
+    let _ = Common.process_adding_file db filename tags master_key no_index in
     Ok ()
   end
 
@@ -68,6 +69,7 @@ let run_add_command db (cmd : add_command) =
   add_command_walk_tree db cmd.filename
     (match cmd.tags with Some t -> String.split_on_char ',' t | None -> [])
     cmd.key
+    cmd.no_index
 
 (* Get command implementation *)
 let run_get_command db (cmd : get_command) =
@@ -165,21 +167,22 @@ let setup_cli () =
   in
 
   let add_cmd =
-    let tags     = Arg.(value & opt (some string) None & info ["tags"] ~docv:"TAGS" ~doc:"Tags to add to the filename") in
-    let filename = Arg.(required & pos 0 (some string) None & info [] ~docv:"FILENAME") in
+    let tags      = Arg.(value & opt (some string) None & info ["tags"]     ~docv:"TAGS"     ~doc:"Tags to add to the filename") in
+    let filename  = Arg.(required & pos 0 (some string) None & info [] ~docv:"FILENAME") in
     let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE") in
+    let no_index  = Arg.(value & flag & info ["no-index"] ~doc:"Do not build the inverted index for this file") in
 
-    let term = Term.(const (fun tags filename key_filename db_opt ->
+    let term = Term.(const (fun tags filename key_filename no_index db_opt ->
         let db = match db_opt with
           | Some db -> db
           | None -> failwith "Database file path is required"
         in
         let master_key = read_crypt_key key_filename in
-        let cmd = { tags; filename; key = master_key } in
+        let cmd = { tags; filename; key = master_key; no_index } in
         let db_conn = get_connection db in
         ignore (run_add_command db_conn cmd);
         0
-      ) $ tags $ filename $ key_filename $ db_arg)
+      ) $ tags $ filename $ key_filename $ no_index $ db_arg)
     in
     Cmd.v (Cmd.info "add" ~doc:"Add document") term
   in

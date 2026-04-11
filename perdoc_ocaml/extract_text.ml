@@ -1,22 +1,79 @@
-(* Text extraction module for perdoc - OCaml version with stdlib only *)
-(* Simplified text extraction - would need proper OCR libraries *)
-let tesseract_extract _ _ =
-  (* This would call tesseract OCR in a real implementation *)
-  "Extracted text from image"
+(* Text extraction module for perdoc - OCaml version *)
 
-let mutool_convert _ _ =
-  (* This would call mutool to convert PDF to images then OCR *)
-  "Extracted text from PDF"
+let run_command cmd args =
+  let full_args = Array.of_list (cmd :: args) in
+  let pid = Unix.open_process_args cmd full_args in
+  let _ = Unix.close_process pid in
+  ()
 
-let extract_text filename (language : Inverted_index.language) =
-  let mimetype = "application/octet-stream" in
-  match mimetype with
-  | "image/jpeg" | "image/png" ->
-      let ic = open_in_bin filename in
-      let len = in_channel_length ic in
-      let content = Bytes.create len in
-      really_input ic content 0 len;
-      close_in ic;
-      tesseract_extract (Bytes.to_string content) language
-  | "application/pdf" -> mutool_convert filename language
-  | _ -> ""
+let run_command_capture cmd args =
+  let full_args = Array.of_list (cmd :: args) in
+  let ic = Unix.open_process_args_in cmd full_args in
+  let buf = Buffer.create 1024 in
+  (try
+    while true do
+      Buffer.add_channel buf ic 4096
+    done
+  with End_of_file -> ());
+  let _ = Unix.close_process_in ic in
+  Buffer.contents buf
+
+let command_available cmd =
+  try
+    let ic = Unix.open_process_in (Printf.sprintf "command -v %s" (Filename.quote cmd)) in
+    let line = (try input_line ic with End_of_file -> "") in
+    let _ = Unix.close_process_in ic in
+    String.length (String.trim line) > 0
+  with _ -> false
+
+let tesseract_extract filename language =
+  if not (command_available "tesseract") then ""
+  else begin
+    let lang_code = match language with
+      | Inverted_index.French  -> "fra"
+      | Inverted_index.English -> "eng"
+    in
+    run_command_capture "tesseract" [filename; "stdout"; "-l"; lang_code]
+  end
+
+let mutool_convert filename language =
+  if not (command_available "mutool") then ""
+  else begin
+    let dir = Filename.temp_file "perdoc" "pdf" in
+    Unix.unlink dir;
+    Unix.mkdir dir 0o700;
+    let out_pattern = Filename.concat dir "out_%d.png" in
+    run_command "mutool" ["convert"; "-F"; "png"; "-o"; out_pattern; filename];
+    let entries = Sys.readdir dir in
+    Array.sort String.compare entries;
+    let buf = Buffer.create 1024 in
+    Array.iter (fun entry ->
+      let path = Filename.concat dir entry in
+      let text = tesseract_extract path language in
+      Buffer.add_char buf ' ';
+      Buffer.add_string buf text
+    ) entries;
+    (try
+      Array.iter (fun entry ->
+        Unix.unlink (Filename.concat dir entry)
+      ) (Sys.readdir dir)
+    with _ -> ());
+    (try Unix.rmdir dir with _ -> ());
+    Buffer.contents buf
+  end
+
+let get_mime_type filename =
+  try
+    let cmd = Printf.sprintf "file --brief --mime-type %s" (Filename.quote filename) in
+    let ic = Unix.open_process_in cmd in
+    let result = (try input_line ic with End_of_file -> "") in
+    let _ = Unix.close_process_in ic in
+    String.trim result
+  with _ -> "application/octet-stream"
+
+let extract_text filename language =
+  let mime = get_mime_type filename in
+  match mime with
+  | "image/jpeg" | "image/png" -> tesseract_extract filename language
+  | "application/pdf"          -> mutool_convert filename language
+  | _                          -> ""
