@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Integration tests for the perdoc CLI: createdb, add (with tags), get and list.
+# Integration tests for the perdoc CLI: createdb, add (with tags), get, list,
+# merge and delete.
 # Does NOT exercise the "encrypt"/"decrypt" subcommands.
 set -uo pipefail
 
@@ -123,6 +124,52 @@ assert_equal "re-adding an existing tag does not create a duplicate" "$tag_count
 stored_date=$(sqlite3 "$DB" "SELECT user_date FROM document WHERE id = $remb_id;")
 assert_equal "get --date updates the document's date" "$stored_date" "2024-03-21"
 
+echo "== merge =="
+page_count_guide_before=$(sqlite3 "$DB" "SELECT COUNT(*) FROM page WHERE document_id = $guide_id;")
+assert_equal "guide document has one page before merge" "$page_count_guide_before" "1"
+
+index_count_guide_before=$(sqlite3 "$DB" "SELECT COUNT(*) FROM document_inverted_index WHERE document_id = $guide_id;")
+assert_equal "guide document has no index entries before merge (added with --no-index)" "$index_count_guide_before" "0"
+
+out=$("$BIN" merge "$guide_id" "$remb_id" --key "$KEY" --db "$DB" 2>&1)
+assert_contains "merge reports the merged document ids" "$out" "Merged document(s) $remb_id into document $guide_id"
+
+out=$("$BIN" list --db "$DB" 2>&1)
+assert_line_count "list shows one fewer document after merge" "$out" 2
+if [[ "$out" == *"pas_a_pas_aide_carburant_travailleurs_grands_rouleurs.pdf"* ]]; then
+  ko "merged-away remboursement pdf no longer appears in list"
+else
+  ok "merged-away remboursement pdf no longer appears in list"
+fi
+
+page_count_guide_after=$(sqlite3 "$DB" "SELECT COUNT(*) FROM page WHERE document_id = $guide_id;")
+assert_equal "guide document has both pages after merge" "$page_count_guide_after" "2"
+
+page_orders=$(sqlite3 "$DB" "SELECT \"order\" FROM page WHERE document_id = $guide_id ORDER BY \"order\";")
+assert_equal "merged pages are renumbered 1 and 2" "$page_orders" "$(printf '1\n2')"
+
+index_count_guide_after=$(sqlite3 "$DB" "SELECT COUNT(*) FROM document_inverted_index WHERE document_id = $guide_id;")
+if [[ "$index_count_guide_after" -gt 0 ]]; then
+  ok "merge rebuilds the target document's inverted index"
+else
+  ko "merge rebuilds the target document's inverted index (expected more than 0 entries, got $index_count_guide_after)"
+fi
+
+out=$("$BIN" list --tags urgent --key "$KEY" --db "$DB" 2>&1)
+assert_line_count "the target document keeps its own tags after merge" "$out" 1
+
+out=$("$BIN" get "$remb_id" --key "$KEY" --db "$DB" 2>&1)
+assert_contains "the merged-away source document is deleted" "$out" "No document with this id"
+
+tag_document_count_remb_after=$(sqlite3 "$DB" "SELECT COUNT(*) FROM tag_document WHERE document_id = $remb_id;")
+assert_equal "merge removes the source document's tag associations" "$tag_document_count_remb_after" "0"
+
+out=$("$BIN" merge 999999 "$guide_id" --key "$KEY" --db "$DB" 2>&1)
+assert_contains "merge with an unknown target id reports an error" "$out" "No document with id 999999"
+
+out=$("$BIN" merge "$guide_id" 999999 --key "$KEY" --db "$DB" 2>&1)
+assert_contains "merge with an unknown source id reports an error" "$out" "No document with id 999999"
+
 echo "== delete =="
 page_count_before=$(sqlite3 "$DB" "SELECT COUNT(*) FROM page WHERE document_id = $tva_id;")
 assert_equal "tva document has a page before deletion" "$page_count_before" "1"
@@ -131,7 +178,7 @@ out=$("$BIN" delete "$tva_id" --db "$DB" 2>&1)
 assert_contains "delete reports the document was deleted" "$out" "Deleted document $tva_id"
 
 out=$("$BIN" list --db "$DB" 2>&1)
-assert_line_count "list no longer shows the deleted document" "$out" 2
+assert_line_count "list no longer shows the deleted document" "$out" 1
 if [[ "$out" == *"remboursement_de_tva.pdf"* ]]; then
   ko "deleted tva pdf no longer appears in list"
 else
