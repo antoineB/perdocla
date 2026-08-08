@@ -374,6 +374,62 @@ let process_adding_file db filename tags master_key no_index =
   | `New _     -> Printf.printf "Inserted document %s\n" filename
   | `Existing _ -> Printf.printf "Document %s already exists (ID: %d)\n" filename id
 
+(* True if some process on the system currently holds an open file
+   descriptor on [path] (Linux only, via /proc; harmlessly returns false
+   elsewhere). *)
+let file_has_open_fd path =
+  match (try Some (Unix.realpath path) with Unix.Unix_error _ -> None) with
+  | None -> false
+  | Some real ->
+    let is_pid_dir name = String.length name > 0 && String.for_all (fun c -> c >= '0' && c <= '9') name in
+    let fd_points_to_real fd_dir fd =
+      match Unix.readlink (Filename.concat fd_dir fd) with
+      | link -> link = real
+      | exception Unix.Unix_error _ -> false
+    in
+    let pid_has_it_open pid =
+      let fd_dir = Printf.sprintf "/proc/%s/fd" pid in
+      try Array.exists (fd_points_to_real fd_dir) (Sys.readdir fd_dir)
+      with Sys_error _ -> false
+    in
+    (try Array.exists (fun pid -> is_pid_dir pid && pid_has_it_open pid) (Sys.readdir "/proc")
+     with Sys_error _ -> false)
+
+(* Deletes [temp_file] once no process has it open anymore, so a decrypted
+   document does not linger on disk after the viewer used to "consult" it
+   has closed. Runs detached in a background process because launchers like
+   xdg-open (Linux) or open (macOS) hand off to the real viewer and return
+   immediately, so we cannot just wait on them. A short grace period gives
+   the real viewer a chance to open the file before we start watching, and
+   a hard deadline guarantees cleanup even if that never happens (e.g. on a
+   platform without /proc, or an application that reads the file fully
+   before we ever observe it as open). *)
+let cleanup_temp_file_when_closed temp_file =
+  match Unix.fork () with
+  | 0 ->
+    (try
+       ignore (Unix.setsid ());
+       Unix.sleepf 2.0;
+       (* Deadline of half an hour *)
+       let deadline = Unix.gettimeofday () +. 30. *. 60. in
+       let seen_open = ref false in
+       let rec loop () =
+         if Sys.file_exists temp_file then begin
+           let is_open = file_has_open_fd temp_file in
+           if is_open then seen_open := true;
+           if (!seen_open && not is_open) || ((not is_open) && Unix.gettimeofday () > deadline) then
+             (try Unix.unlink temp_file with Unix.Unix_error _ -> ())
+           else begin
+               Unix.sleepf (if !seen_open then 60.0 else 10.0);
+             loop ()
+           end
+         end
+       in
+       loop ()
+     with _ -> ());
+    Unix._exit 0
+  | _ -> ()
+
 let consult_document db doc master_key =
   let results = db_exec_query db
     "SELECT executable FROM consult_executable WHERE mime_type = ?"
@@ -383,12 +439,17 @@ let consult_document db doc master_key =
     | [] -> None
     | row :: _ -> row.(0) |> Data.to_string
   in
-  let command, args = match executable with
-    | Some exe -> (exe, [])
+  (* [blocks] tells us whether waiting on the launched process (below) also
+     waits for the real viewer: a user-configured executable is assumed to
+     run in the foreground, but xdg-open/open/start all hand off to the real
+     viewer and return immediately, so we can't rely on them to know when
+     the viewer is actually done with the file. *)
+  let command, args, blocks = match executable with
+    | Some exe -> (exe, [], true)
     | None ->
         let os_type = Sys.os_type in
         if os_type = "Win32" || os_type = "Cygwin" then
-          ("cmd", ["/C"; "start"])
+          ("cmd", ["/C"; "start"], false)
         else if os_type = "Unix" then
           let is_mac =
             try
@@ -398,10 +459,10 @@ let consult_document db doc master_key =
               String.length line >= 6 && String.sub line 0 6 = "Darwin"
             with _ -> false
           in
-          if is_mac then ("open", ["-n"])
-          else ("xdg-open", [])
+          if is_mac then ("open", ["-n"], false)
+          else ("xdg-open", [], false)
         else
-          ("xdg-open", [])
+          ("xdg-open", [], false)
   in
   let temp_file = Filename.temp_file "perdoc" "tmp" in
   match decrypt_binary doc master_key with
@@ -412,10 +473,10 @@ let consult_document db doc master_key =
       let full_args = Array.of_list (command :: args @ [temp_file]) in
       let pid = Unix.open_process_args full_args.(0) full_args in
       let _ = Unix.close_process pid in
-      if command <> "xdg-open" then
+      if blocks then
         (try Unix.unlink temp_file with Unix.Unix_error _ -> ())
       else
-        Printf.printf "Remove %s yourself\n" temp_file;
+        cleanup_temp_file_when_closed temp_file;
       Ok ()
   | Error e -> Error e
 
