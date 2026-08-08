@@ -16,7 +16,7 @@ type list_command = {
 
 type add_command = {
   tags : string option;
-  filename : string;
+  filenames : string list;
   key : string;
   no_index : bool;
 }
@@ -27,6 +27,7 @@ type get_command = {
   date : string option;
   output : string option;
   consult : bool;
+  add_page : string option;
   key : string;
 }
 
@@ -66,10 +67,27 @@ let rec add_command_walk_tree db filename tags master_key no_index =
   end
 
 let run_add_command db (cmd : add_command) =
-  add_command_walk_tree db cmd.filename
-    (match cmd.tags with Some t -> String.split_on_char ',' t | None -> [])
-    cmd.key
-    cmd.no_index
+  let tags = (match cmd.tags with Some t -> String.split_on_char ',' t | None -> []) in
+  match cmd.filenames with
+  | [] -> Error "No filename provided"
+  | [filename] ->
+    (* A single argument can be a file or a directory (recursed into,
+       creating one document per file found). Several arguments must all be
+       plain files: their contents become the pages of one new document. *)
+    add_command_walk_tree db filename tags cmd.key cmd.no_index
+  | filenames ->
+    let not_files = List.filter (fun f ->
+        match (try Some (Unix.stat f) with Unix.Unix_error _ -> None) with
+        | Some stat -> stat.Unix.st_kind <> Unix.S_REG
+        | None -> true
+      ) filenames
+    in
+    if not_files <> [] then
+      Error (Printf.sprintf "Not a file: %s" (String.concat ", " not_files))
+    else begin
+      Common.process_adding_files db filenames tags cmd.key cmd.no_index;
+      Ok ()
+    end
 
 (* Get command implementation *)
 let run_get_command db (cmd : get_command) =
@@ -93,10 +111,17 @@ let run_get_command db (cmd : get_command) =
        Common.update_date_to_document db doc.Common.id date_str
      | None -> ());
 
+    (* Handle add-page *)
+    (match cmd.add_page with
+     | Some page_filename ->
+       let order = Common.add_page_to_document db doc.id page_filename cmd.key false in
+       Printf.printf "Added page %s to document %d (order %d)\n" page_filename doc.id order
+     | None -> ());
+
     (* Handle output *)
     (match cmd.output with
      | Some output_file ->
-       (match Common.decrypt_binary doc cmd.key with
+       (match Common.decrypt_first_page db doc.id cmd.key with
         | Ok content ->
           let oc = open_out_bin output_file in
           output_string oc content;
@@ -169,21 +194,24 @@ let setup_cli () =
 
   let add_cmd =
     let tags      = Arg.(value & opt (some string) None & info ["tags"]     ~docv:"TAGS"     ~doc:"Tags to add to the filename") in
-    let filename  = Arg.(required & pos 0 (some string) None & info [] ~docv:"FILENAME") in
+    let filenames = Arg.(non_empty & pos_all string [] & info [] ~docv:"FILENAME"
+                            ~doc:"File(s) to add. A single file or directory behaves as before; \
+                                   several files are combined into the pages of one document.") in
     let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE") in
     let no_index  = Arg.(value & flag & info ["no-index"] ~doc:"Do not build the inverted index for this file") in
 
-    let term = Term.(const (fun tags filename key_filename no_index db_opt ->
+    let term = Term.(const (fun tags filenames key_filename no_index db_opt ->
         let db = match db_opt with
           | Some db -> db
           | None -> failwith "Database file path is required"
         in
         let master_key = read_crypt_key key_filename in
-        let cmd = { tags; filename; key = master_key; no_index } in
+        let cmd = { tags; filenames; key = master_key; no_index } in
         let db_conn = get_connection db in
-        ignore (run_add_command db_conn cmd);
-        0
-      ) $ tags $ filename $ key_filename $ no_index $ db_arg)
+        (match run_add_command db_conn cmd with
+         | Ok () -> 0
+         | Error msg -> Printf.eprintf "Error: %s\n" msg; 1)
+      ) $ tags $ filenames $ key_filename $ no_index $ db_arg)
     in
     Cmd.v (Cmd.info "add" ~doc:"Add document") term
   in
@@ -194,19 +222,20 @@ let setup_cli () =
     let date     = Arg.(value & opt (some string) None & info ["date"]   ~docv:"DATE"   ~doc:"Date to add to the document") in
     let output   = Arg.(value & opt (some string) None & info ["output"] ~docv:"OUTPUT" ~doc:"File where to write the content") in
     let consult  = Arg.(value & flag & info ["consult"] ~doc:"Consult file using default program") in
+    let add_page = Arg.(value & opt (some string) None & info ["add-page"] ~docv:"FILE" ~doc:"Add a file as a new page of this document") in
     let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
 
-    let term = Term.(const (fun id tags date output consult db_opt key_filename ->
+    let term = Term.(const (fun id tags date output consult add_page db_opt key_filename ->
         let db = match db_opt with
           | Some db -> db
           | None -> failwith "Database file path is required"
         in
         let master_key = read_crypt_key key_filename in
-        let cmd = { id; tags; date; output; consult; key = master_key } in
+        let cmd = { id; tags; date; output; consult; add_page; key = master_key } in
         let db_conn = get_connection db in
         ignore (run_get_command db_conn cmd);
         0
-      ) $ id $ tags $ date $ output $ consult $ db_arg $ key_filename)
+      ) $ id $ tags $ date $ output $ consult $ add_page $ db_arg $ key_filename)
     in
     Cmd.v (Cmd.info "get" ~doc:"Get document") term
   in

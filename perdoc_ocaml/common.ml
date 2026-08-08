@@ -8,7 +8,16 @@ type document = {
   created_at : string;
   filename : string;
   mimetype : string;
+}
+
+(* A document can be composed of several files (e.g. several scanned
+   pages); each one is stored, encrypted, as its own page row. *)
+type page = {
+  page_id : int;
+  document_id : int;
+  page_order : int;
   binary : string;
+  content_length : int;
   key : string;
 }
 
@@ -70,7 +79,13 @@ let insert_document db filename master_key no_index =
 
   let sha256 = Digest.string content |> Digest.to_hex in
 
-  let existing = db_exec_query db "SELECT id FROM document WHERE sha256 = ?" [| Data.TEXT sha256 |] in
+  let existing = db_exec_query db
+    "SELECT p.document_id
+     FROM page AS p
+     JOIN document AS d ON d.id = p.document_id
+     WHERE p.sha256 = ?"
+    [| Data.TEXT sha256 |]
+  in
   match existing with
   | [] ->
       let guess_mime_from_extension filename =
@@ -122,27 +137,32 @@ let insert_document db filename master_key no_index =
           guess_mime_from_extension filename
       in
 
-      let _ = Crypt.use_dev_urandom () in
-      let document_key = Mirage_crypto_rng.generate 32 in
+      let _ = db_exec_update db
+        "INSERT INTO document(filename, mime_type) VALUES(?, ?)"
+        [| Data.TEXT filename; Data.TEXT mimetype |]
+      in
+      let id = last_insert_rowid db |> Int64.to_int in
 
-      let cipher = Mirage_crypto.AES.GCM.of_secret document_key in
+      let _ = Crypt.use_dev_urandom () in
+      let page_key = Mirage_crypto_rng.generate 32 in
+
+      let cipher = Mirage_crypto.AES.GCM.of_secret page_key in
       let nonce = Mirage_crypto_rng.generate 12 in
       let encrypted_binary = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce content in
       let encrypted_content = nonce ^ encrypted_binary in
 
       let master_cipher = Mirage_crypto.AES.GCM.of_secret master_key in
       let master_nonce = Mirage_crypto_rng.generate 12 in
-      let encrypted_key = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:master_cipher ~nonce:master_nonce document_key in
+      let encrypted_key = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:master_cipher ~nonce:master_nonce page_key in
       let encrypted_key_with_nonce = master_nonce ^ encrypted_key in
 
-      let _ = db_exec_update db
-        "INSERT INTO document(sha256, binary, filename, mime_type, content_length, key)
+      ignore (db_exec_update db
+        "INSERT INTO page(document_id, \"order\", binary, content_length, key, sha256)
          VALUES(?, ?, ?, ?, ?, ?)"
-        [| Data.TEXT sha256; Data.TEXT encrypted_content; Data.TEXT filename;
-           Data.TEXT mimetype; Data.INT (Int64.of_int (String.length content));
-           Data.TEXT encrypted_key_with_nonce |]
-      in
-      let id = last_insert_rowid db |> Int64.to_int in
+        [| Data.INT (Int64.of_int id);
+           Data.INT 1L; Data.TEXT encrypted_content;
+           Data.INT (Int64.of_int (String.length content)); Data.TEXT encrypted_key_with_nonce;
+           Data.TEXT sha256 |]);
 
       if not no_index then begin
         let index_salt = get_or_create_index_salt db master_key in
@@ -165,19 +185,57 @@ let insert_document db filename master_key no_index =
       | Some id -> `Existing id
       | None -> failwith "Erreur de conversion SQL"
 
-let decrypt_binary doc master_key =
-  let nonce = String.sub doc.key 0 12 in
-  let encrypted_key = String.sub doc.key 12 (String.length doc.key - 12) in
+let get_first_page db document_id : page option =
+  let results = db_exec_query db
+    "SELECT id, document_id, \"order\", binary, content_length, key
+     FROM page WHERE document_id = ? ORDER BY \"order\" ASC LIMIT 1"
+    [| Data.INT (Int64.of_int document_id) |]
+  in
+  match results with
+  | [] -> None
+  | row :: _ ->
+      Some {
+        page_id = (match row.(0) |> Data.to_int with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        document_id = (match row.(1) |> Data.to_int with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        page_order = (match row.(2) |> Data.to_int with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        binary = (match row.(3) |> Data.to_string with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        content_length = (match row.(4) |> Data.to_int with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        key = (match row.(5) |> Data.to_string with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+      }
+  | exception _ -> None
+
+let decrypt_page page master_key =
+  let nonce = String.sub page.key 0 12 in
+  let encrypted_key = String.sub page.key 12 (String.length page.key - 12) in
   let master_key_conv = Mirage_crypto.AES.GCM.of_secret master_key in
   match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:master_key_conv ~nonce encrypted_key with
   | Some key ->
       let cipher = Mirage_crypto.AES.GCM.of_secret key in
-      let nonce = String.sub doc.binary 0 12 in
-      let encrypted_binary = String.sub doc.binary 12 (String.length doc.binary - 12) in
+      let nonce = String.sub page.binary 0 12 in
+      let encrypted_binary = String.sub page.binary 12 (String.length page.binary - 12) in
       (match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:cipher ~nonce encrypted_binary with
        | Some binary -> Ok binary
        | None -> Error "Erreur de déchiffrement")
   | None -> Error "Erreur de déchiffrement"
+
+(* A document may have several pages; consulting/exporting it always shows
+   the first one, ordered by ["order"]. *)
+let decrypt_first_page db document_id master_key =
+  match get_first_page db document_id with
+  | None -> Result.Error "Ce document n'a aucune page"
+  | Some page -> decrypt_page page master_key
 
 let get_or_create_tag_key db master_key =
   let result = db_exec_query db "SELECT value FROM setting WHERE name = 'tag_key'" [||] in
@@ -317,14 +375,12 @@ let search_documents db search_text date mime filename tags master_key : documen
       mimetype = (match row.(3) |> Data.to_string with
           | Some i -> i
           | None -> failwith "Erreur de conversion SQL");
-      binary = "";
-      key = "";
     }
   ) rows
 
 let get_document db document_id : document option =
   let results = db_exec_query db
-    "SELECT filename, created_at, mime_type, binary, key FROM document WHERE id = ?"
+    "SELECT filename, created_at, mime_type FROM document WHERE id = ?"
     [| Data.INT (Int64.of_int document_id) |]
   in
   match results with
@@ -341,12 +397,6 @@ let get_document db document_id : document option =
         mimetype = (match row.(2) |> Data.to_string with
           | Some i -> i
           | None -> failwith "Erreur de conversion SQL");
-        binary = (match row.(3) |> Data.to_string with
-          | Some i -> i
-          | None -> failwith "Erreur de conversion SQL");
-        key = (match row.(4) |> Data.to_string with
-          | Some i -> i
-          | None -> failwith "Erreur de conversion SQL");
       }
   | exception _ -> None
 
@@ -356,12 +406,18 @@ let create_database_schema db =
       id integer PRIMARY KEY,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       user_date TIMESTAMP,
-      sha256 bytes UNIQUE,
-      binary bytes,
       filename string,
-      mime_type string,
+      mime_type string
+    );";
+    "CREATE TABLE IF NOT EXISTS page(
+      id integer PRIMARY KEY,
+      document_id int,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      \"order\" integer,
+      binary bytes,
       content_length integer,
-      key bytes
+      key bytes,
+      sha256 bytes UNIQUE
     );";
     "CREATE TABLE IF NOT EXISTS tag(id integer PRIMARY KEY, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, name bytes UNIQUE);";
     "CREATE TABLE IF NOT EXISTS tag_document(tag_id int, document_id int, UNIQUE(tag_id, document_id));";
@@ -386,6 +442,98 @@ let process_adding_file db filename tags master_key no_index =
   match result with
   | `New _     -> Printf.printf "Inserted document %s\n" filename
   | `Existing _ -> Printf.printf "Document %s already exists (ID: %d)\n" filename id
+
+(* Adds [filename] as a new page of an existing document, appended after
+   whatever pages it already has ("order" = max + 1), encrypted the same
+   way the first page is at document creation. Returns the page's order. *)
+let add_page_to_document db document_id filename master_key no_index =
+  let ic = open_in_bin filename in
+  let content =
+    let len = in_channel_length ic in
+    let buf = Bytes.create len in
+    really_input ic buf 0 len;
+    close_in ic;
+    Bytes.to_string buf
+  in
+
+  let sha256 = Digest.string content |> Digest.to_hex in
+
+  let next_order =
+    let result = db_exec_query db
+      "SELECT COALESCE(MAX(p.\"order\"), 0) + 1
+       FROM page AS p
+       WHERE p.document_id = ?"
+      [| Data.INT (Int64.of_int document_id) |]
+    in
+    match result with
+    | row :: _ ->
+      (match row.(0) |> Data.to_int with
+       | Some o -> o
+       | None -> failwith "Erreur de conversion SQL")
+    | [] -> 1
+  in
+
+  let _ = Crypt.use_dev_urandom () in
+  let page_key = Mirage_crypto_rng.generate 32 in
+  let cipher = Mirage_crypto.AES.GCM.of_secret page_key in
+  let nonce = Mirage_crypto_rng.generate 12 in
+  let encrypted_binary = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce content in
+  let encrypted_content = nonce ^ encrypted_binary in
+
+  let master_cipher = Mirage_crypto.AES.GCM.of_secret master_key in
+  let master_nonce = Mirage_crypto_rng.generate 12 in
+  let encrypted_key = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:master_cipher ~nonce:master_nonce page_key in
+  let encrypted_key_with_nonce = master_nonce ^ encrypted_key in
+
+  ignore (db_exec_update db
+    "INSERT INTO page(document_id, \"order\", binary, content_length, key, sha256)
+     VALUES(?, ?, ?, ?, ?, ?)"
+    [| Data.INT (Int64.of_int document_id);
+       Data.INT (Int64.of_int next_order);
+       Data.TEXT encrypted_content; Data.INT (Int64.of_int (String.length content));
+       Data.TEXT encrypted_key_with_nonce; Data.TEXT sha256 |]);
+
+  if not no_index then begin
+    let index_salt = get_or_create_index_salt db master_key in
+    let text = Extract_text.extract_text filename French in
+    let words = Inverted_index.stem_text text French in
+    List.iter (fun (word, positions) ->
+      if String.length word > 1 then
+        let hmac_word = Digestif.SHA3_256.(to_raw_string (digest_string (index_salt ^ word))) in
+        let positions_json = Yojson.Safe.to_string (`List (List.map (fun p -> `Int p) positions)) in
+        (* A word already indexed for this document (from an earlier page)
+           just has its stored positions replaced: positions aren't used by
+           search matching (an EXISTS check), only the word itself is. *)
+        ignore (db_exec_update db
+          "INSERT INTO document_inverted_index(document_id, word, positions)
+           VALUES(?, ?, ?)
+           ON CONFLICT(document_id, word) DO UPDATE SET positions = excluded.positions"
+          [| Data.INT (Int64.of_int document_id); Data.BLOB hmac_word; Data.TEXT positions_json |])
+    ) words
+  end;
+
+  next_order
+
+(* Adds several files as pages of a single new document: the first file
+   becomes the document (and its first page, as [insert_document] already
+   does), the rest are appended as further pages in the order given. *)
+let process_adding_files db filenames tags master_key no_index =
+  match filenames with
+  | [] -> failwith "No filename provided"
+  | first :: rest ->
+    let result = insert_document db first master_key no_index in
+    let id = match result with
+      | `New id -> id
+      | `Existing id -> id
+    in
+    List.iter (fun tag -> add_tag_to_document db id tag master_key) tags;
+    (match result with
+     | `New _      -> Printf.printf "Inserted document %s\n" first
+     | `Existing _ -> Printf.printf "Document %s already exists (ID: %d)\n" first id);
+    List.iter (fun filename ->
+        let order = add_page_to_document db id filename master_key no_index in
+        Printf.printf "Added page %s to document %d (order %d)\n" filename id order
+      ) rest
 
 (* True if some process on the system currently holds an open file
    descriptor on [path] (Linux only, via /proc; harmlessly returns false
@@ -478,7 +626,7 @@ let consult_document db doc master_key =
           ("xdg-open", [], false)
   in
   let temp_file = Filename.temp_file "perdoc" "tmp" in
-  match decrypt_binary doc master_key with
+  match decrypt_first_page db doc.id master_key with
   | Ok binary ->
       let oc = open_out_bin temp_file in
       output_string oc binary;
