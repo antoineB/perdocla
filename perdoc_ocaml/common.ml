@@ -34,18 +34,28 @@ let db_exec_update (db : db) query params =
   changes
 
 (* Database operations *)
-let get_or_create_index_salt db =
+let get_or_create_index_salt db master_key =
   let result = db_exec_query db "SELECT value FROM setting WHERE name = 'index_salt'" [||] in
   match result with
   | [] ->
       let _ = Crypt.use_dev_urandom () in
       let salt = Mirage_crypto_rng.generate 32 in
-      ignore (db_exec_update db "INSERT INTO setting(name, value) VALUES('index_salt', ?)" [| Data.BLOB salt |]);
+      let cipher = Mirage_crypto.AES.GCM.of_secret master_key in
+      let nonce = Mirage_crypto_rng.generate 12 in
+      let encrypted_salt = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce salt in
+      let encrypted_salt_with_nonce = nonce ^ encrypted_salt in
+      ignore (db_exec_update db "INSERT INTO setting(name, value) VALUES('index_salt', ?)" [| Data.TEXT encrypted_salt_with_nonce |]);
       salt
   | row :: _ ->
     (match row.(0) |> Data.to_string with
      | None -> failwith "Erreur de conversion SQL"
-     | Some salt -> salt)
+     | Some encrypted_salt_with_nonce ->
+       let nonce = String.sub encrypted_salt_with_nonce 0 12 in
+       let encrypted_salt = String.sub encrypted_salt_with_nonce 12 (String.length encrypted_salt_with_nonce - 12) in
+       let cipher = Mirage_crypto.AES.GCM.of_secret master_key in
+       (match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:cipher ~nonce encrypted_salt with
+        | Some salt -> salt
+        | None -> failwith "Erreur de déchiffrement"))
   | exception _ -> failwith "Erreur de conversion SQL"
 
 let insert_document db filename master_key no_index =
@@ -135,7 +145,7 @@ let insert_document db filename master_key no_index =
       let id = last_insert_rowid db |> Int64.to_int in
 
       if not no_index then begin
-        let index_salt = get_or_create_index_salt db in
+        let index_salt = get_or_create_index_salt db master_key in
         let text = Extract_text.extract_text filename French in
         let words = Inverted_index.stem_text text French in
         List.iter (fun (word, positions) ->
@@ -278,14 +288,17 @@ let search_documents db search_text date mime filename tags master_key : documen
   (match search_text with
    | None -> ()
    | Some text ->
-     let index_salt = get_or_create_index_salt db in
-     let stemmed = Inverted_index.stem_text text Inverted_index.French in
-     List.iter (fun (word, _) ->
-       let hashed_word = Digestif.SHA3_256.(to_raw_string (digest_string (index_salt ^ word))) in
-       add_condition
-         "EXISTS (SELECT 1 FROM document_inverted_index WHERE document_id = d.id AND word = ?)"
-         (Data.BLOB hashed_word)
-     ) stemmed);
+     (match master_key with
+      | None -> failwith "No master key provided"
+      | Some master_key ->
+        let index_salt = get_or_create_index_salt db master_key in
+        let stemmed = Inverted_index.stem_text text Inverted_index.French in
+        List.iter (fun (word, _) ->
+          let hashed_word = Digestif.SHA3_256.(to_raw_string (digest_string (index_salt ^ word))) in
+          add_condition
+            "EXISTS (SELECT 1 FROM document_inverted_index WHERE document_id = d.id AND word = ?)"
+            (Data.BLOB hashed_word)
+        ) stemmed));
 
   let rows = db_exec_query db !query (Array.of_list (List.rev !params)) in
 

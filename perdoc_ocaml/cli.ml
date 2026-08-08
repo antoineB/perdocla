@@ -146,8 +146,9 @@ let setup_cli () =
     let key_filename = Arg.(value & opt (some string) None & info ["key"]  ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
 
     let term = Term.(const (fun search date mime filename tags db_opt key_filename ->
-        if (tags = None && key_filename <> None) || (tags <> None && key_filename = None) then
-          failwith "tags and key must be used together";
+        let needs_key = tags <> None || search <> None in
+        if needs_key <> (key_filename <> None) then
+          failwith "tags/search need key parameter";
         let db = match db_opt with
           | Some db -> db
           | None -> failwith "Database file path is required"
