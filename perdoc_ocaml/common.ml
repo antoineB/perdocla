@@ -481,6 +481,46 @@ let reindex_document db document_id master_key =
       ) pages;
     true
 
+let max_page_order db document_id =
+  match db_exec_query db "SELECT COALESCE(MAX(\"order\"), 0) FROM page WHERE document_id = ?"
+          [| Data.INT (Int64.of_int document_id) |] with
+  | row :: _ -> (match row.(0) |> Data.to_int with Some o -> o | None -> 0)
+  | [] -> 0
+
+(* Merges [source_ids] into [target_id]: every page of every source document
+   is reassigned to [target_id], appended after its existing pages (each
+   source's own page order is preserved relative to itself). The target's
+   inverted index is then rebuilt from all of its pages (old and newly
+   moved). A source left without any page afterwards - which is always the
+   case, since all of its pages were just moved out - is deleted, along with
+   its own tags and index entries. *)
+let merge_documents db target_id source_ids master_key =
+  match get_document db target_id with
+  | None -> Result.Error (Printf.sprintf "No document with id %d" target_id)
+  | Some _ ->
+    let missing = List.filter (fun id -> get_document db id = None) source_ids in
+    if missing <> [] then
+      Result.Error (Printf.sprintf "No document with id %s"
+               (String.concat ", " (List.map string_of_int missing)))
+    else begin
+      List.iter (fun source_id ->
+          if source_id <> target_id then begin
+            let next_order = ref (max_page_order db target_id) in
+            List.iter (fun page ->
+                incr next_order;
+                ignore (db_exec_update db
+                  "UPDATE page SET document_id = ?, \"order\" = ? WHERE id = ?"
+                  [| Data.INT (Int64.of_int target_id);
+                     Data.INT (Int64.of_int !next_order);
+                     Data.INT (Int64.of_int page.page_id) |])
+              ) (get_pages db source_id);
+            ignore (delete_document db source_id)
+          end
+        ) source_ids;
+      ignore (reindex_document db target_id master_key);
+      Result.Ok ()
+    end
+
 let create_database_schema db =
   let queries = [
     "CREATE TABLE IF NOT EXISTS document(

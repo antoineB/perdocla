@@ -151,6 +151,14 @@ let run_delete_command db (id : int) =
   else
     Printf.printf "No document with this id\n"
 
+(* Merge command implementation *)
+let run_merge_command db target_id source_ids master_key =
+  match Common.merge_documents db target_id source_ids master_key with
+  | Ok () ->
+    Printf.printf "Merged document(s) %s into document %d\n"
+      (String.concat ", " (List.map string_of_int source_ids)) target_id
+  | Error msg -> Printf.eprintf "Error: %s\n" msg
+
 (* Database connection *)
 let get_connection db_name =
   if db_name = "" then
@@ -287,6 +295,29 @@ let setup_cli () =
     Cmd.v (Cmd.info "delete" ~doc:"Delete a document") term
   in
 
+  let merge_cmd =
+    let target  = Arg.(required & pos 0 (some int) None & info [] ~docv:"TARGET_ID"
+                          ~doc:"Document id the pages are merged into") in
+    let sources = Arg.(non_empty & pos_right 0 int [] & info [] ~docv:"SOURCE_ID"
+                          ~doc:"Document id(s) whose pages are moved into TARGET_ID; \
+                                 emptied of their pages, they are then deleted") in
+    let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE"
+                               ~doc:"The filename containing the key to read from") in
+
+    let term = Term.(const (fun target sources db_opt key_filename ->
+        let db = match db_opt with
+          | Some db -> db
+          | None -> failwith "Database file path is required"
+        in
+        let master_key = read_crypt_key key_filename in
+        let db_conn = get_connection db in
+        run_merge_command db_conn target sources master_key;
+        0
+      ) $ target $ sources $ db_arg $ key_filename)
+    in
+    Cmd.v (Cmd.info "merge" ~doc:"Merge documents' pages into one document") term
+  in
+
   let encrypt_cmd =
     let key_filename    = Arg.(value & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from or if empty to write to") in
     let output_filename = Arg.(required & pos 0 (some string) None & info [] ~docv:"OUTPUT_FILE") in
@@ -352,7 +383,7 @@ let setup_cli () =
     Cmd.v (Cmd.info "decrypt" ~doc:"Decrypt database") term
   in
 
-  [list_cmd; add_cmd; get_cmd; delete_cmd; createdb_cmd; encrypt_cmd; decrypt_cmd]
+  [list_cmd; add_cmd; get_cmd; delete_cmd; merge_cmd; createdb_cmd; encrypt_cmd; decrypt_cmd]
 
 (* Main execution *)
 let exec () =
