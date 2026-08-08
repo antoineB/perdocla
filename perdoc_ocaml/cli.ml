@@ -187,7 +187,7 @@ let setup_cli () =
   in
 
   let list_cmd =
-    let search   = Arg.(value & opt (some string) None & info ["search"]   ~docv:"SEARCH"   ~doc:"Search text") in
+    let search   = Arg.(value & opt (some string) None & info ["search"]   ~docv:"SEARCH"   ~doc:"Search phrase: matched against its stemmed words (a document needs only one to show up); results are ranked by how many stems matched, then by how close together they are in the document") in
     let date     = Arg.(value & opt (some string) None & info ["date"]     ~docv:"DATE"     ~doc:"Date of documents") in
     let mime     = Arg.(value & opt (some string) None & info ["mime"]     ~docv:"MIME"     ~doc:"Mime type of the documents") in
     let filename = Arg.(value & opt (some string) None & info ["filename"] ~docv:"FILENAME" ~doc:"Filename of the document") in

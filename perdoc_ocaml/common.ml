@@ -320,10 +320,54 @@ let update_date_to_document db document_id (date : string) =
   ignore (db_exec_update db "UPDATE document SET user_date = ? WHERE id = ?"
     [| Data.TEXT date; Data.INT (Int64.of_int document_id) |])
 
+(* How many stemmed-word positions apart two matched query terms may be for
+   a document to get the "terms are close together" ranking boost. *)
+let search_proximity_window = 5
+
+(* For a document already known to match the search (it has at least one of
+   [hashed_stems]): how many of the distinct stems it actually contains, and
+   the smallest distance (in stemmed-word positions) between two
+   occurrences of two *different* matched stems. [max_int] means either
+   fewer than two stems matched, or is otherwise not comparable - it just
+   sorts after any document that does have a measurable distance. *)
+let text_search_rank db document_id hashed_stems =
+  let placeholders = String.concat ", " (List.map (fun _ -> "?") hashed_stems) in
+  let rows = db_exec_query db
+      (Printf.sprintf
+         "SELECT positions FROM document_inverted_index WHERE document_id = ? AND word IN (%s)"
+         placeholders)
+      (Array.of_list (Data.INT (Int64.of_int document_id) :: List.map (fun h -> Data.BLOB h) hashed_stems))
+  in
+  let occurrences = List.map (fun row ->
+      match row.(0) |> Data.to_string with
+      | None -> []
+      | Some json ->
+        (match Yojson.Safe.from_string json with
+         | `List positions -> List.filter_map (function `Int i -> Some i | _ -> None) positions
+         | _ -> [])
+    ) rows
+  in
+  let matched_count = List.length occurrences in
+  let rec distinct_pairs = function
+    | [] -> []
+    | x :: rest -> List.map (fun y -> (x, y)) rest @ distinct_pairs rest
+  in
+  let min_distance =
+    List.fold_left (fun best (positions_a, positions_b) ->
+        List.fold_left (fun best pos_a ->
+            List.fold_left (fun best pos_b -> min best (abs (pos_a - pos_b))) best positions_b
+          ) best positions_a
+      ) max_int (distinct_pairs occurrences)
+  in
+  (matched_count, min_distance)
+
 let search_documents db search_text date mime filename tags master_key : document list =
   let query = ref "SELECT d.id, d.created_at, d.filename, d.mime_type FROM document AS d" in
   let params = ref [] in
   let where_clause = ref false in
+  (* Set when [search_text] is given: the hashed stems of the search
+     phrase, used after the query runs to rank matches (see below). *)
+  let ranking_stems = ref None in
 
   let add_condition ?(check_where = true) cond param =
     params := param :: !params;
@@ -372,6 +416,9 @@ let search_documents db search_text date mime filename tags master_key : documen
    | Some d -> add_condition "date(d.user_date) = date(?)" (Data.TEXT d)
    | None -> ());
 
+  (* A search phrase matches a document that contains at least one of its
+     stemmed words (not all of them): results are then ranked below by how
+     many of the stems were found, and how close together they are. *)
   (match search_text with
    | None -> ()
    | Some text ->
@@ -379,18 +426,30 @@ let search_documents db search_text date mime filename tags master_key : documen
       | None -> failwith "No master key provided"
       | Some master_key ->
         let index_salt = get_or_create_index_salt db master_key in
-        let stemmed = Inverted_index.stem_text text Inverted_index.French in
-        List.iter (fun (word, _) ->
-          let hashed_word = Digestif.SHA3_256.(to_raw_string (digest_string (index_salt ^ word))) in
+        let stems = Inverted_index.stem_text text Inverted_index.French
+                    |> List.map fst |> List.sort_uniq compare in
+        if stems <> [] then begin
+          let hashed_stems = List.map
+              (fun word -> Digestif.SHA3_256.(to_raw_string (digest_string (index_salt ^ word))))
+              stems
+          in
+          ranking_stems := Some hashed_stems;
+          let placeholders = String.concat ", " (List.map (fun _ -> "?") hashed_stems) in
           add_condition
-            "EXISTS (SELECT 1 FROM document_inverted_index WHERE document_id = d.id AND word = ?)"
-            (Data.BLOB hashed_word)
-        ) stemmed));
+            (Printf.sprintf
+               "EXISTS (SELECT 1 FROM document_inverted_index WHERE document_id = d.id AND word IN (%s))"
+               placeholders)
+            (Data.BLOB (List.hd hashed_stems));
+          (* [add_condition] only threads through a single param; the rest
+             of the IN-list values are appended the same way it prepends
+             its own, so the final order (after the trailing [List.rev])
+             still matches the placeholders as written above. *)
+          params := List.rev_append (List.map (fun h -> Data.BLOB h) (List.tl hashed_stems)) !params
+        end));
 
   let rows = db_exec_query db !query (Array.of_list (List.rev !params)) in
 
-  List.map (fun row ->
-
+  let documents = List.map (fun row ->
     {
       id = (match row.(0) |> Data.to_int with
           | Some i -> i
@@ -405,7 +464,21 @@ let search_documents db search_text date mime filename tags master_key : documen
           | Some i -> i
           | None -> failwith "Erreur de conversion SQL");
     }
-  ) rows
+  ) rows in
+
+  match !ranking_stems with
+  | None -> documents
+  | Some hashed_stems ->
+    documents
+    |> List.map (fun doc -> (doc, text_search_rank db doc.id hashed_stems))
+    |> List.stable_sort (fun (_, (count_a, dist_a)) (_, (count_b, dist_b)) ->
+        if count_a <> count_b then compare count_b count_a
+        else
+          let close_a = dist_a <= search_proximity_window in
+          let close_b = dist_b <= search_proximity_window in
+          if close_a <> close_b then compare close_b close_a
+          else compare dist_a dist_b)
+    |> List.map fst
 
 let get_document db document_id : document option =
   let results = db_exec_query db

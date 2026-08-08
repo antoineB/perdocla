@@ -41,6 +41,11 @@ let next_word_pos text start =
     let raw = String.sub text word_start (word_end - word_start) in
     Some (String.lowercase_ascii raw, word_end)
 
+let is_stop_word language word =
+  match language with
+  | French  -> Stop_words_fr.mem word
+  | English -> Stop_words_en.mem word
+
 let stem_text text language =
   let stemmer = make_stemmer language in
   let word_positions : (string, int list) Hashtbl.t = Hashtbl.create 64 in
@@ -50,7 +55,7 @@ let stem_text text language =
     match next_word_pos text !pos with
     | None -> pos := String.length text
     | Some (word, next_pos) ->
-      if String.length word > 1 then begin
+      if String.length word > 1 && not (is_stop_word language word) then begin
         let stemmed = stemmer_stem stemmer word in
         let current = try Hashtbl.find word_positions stemmed with Not_found -> [] in
         Hashtbl.replace word_positions stemmed (!idx :: current)
