@@ -135,6 +135,13 @@ let run_get_command db (cmd : get_command) =
     else
       Ok ()
 
+(* Delete command implementation *)
+let run_delete_command db (id : int) =
+  if Common.delete_document db id then
+    Printf.printf "Deleted document %d\n" id
+  else
+    Printf.printf "No document with this id\n"
+
 (* Database connection *)
 let get_connection db_name =
   if db_name = "" then
@@ -254,6 +261,22 @@ let setup_cli () =
     Cmd.v (Cmd.info "createdb" ~doc:"Create database") term
   in
 
+  let delete_cmd =
+    let id = Arg.(required & pos 0 (some int) None & info [] ~docv:"ID") in
+
+    let term = Term.(const (fun id db_opt ->
+        let db = match db_opt with
+          | Some db -> db
+          | None -> failwith "Database file path is required"
+        in
+        let db_conn = get_connection db in
+        run_delete_command db_conn id;
+        0
+      ) $ id $ db_arg)
+    in
+    Cmd.v (Cmd.info "delete" ~doc:"Delete a document") term
+  in
+
   let encrypt_cmd =
     let key_filename    = Arg.(value & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from or if empty to write to") in
     let output_filename = Arg.(required & pos 0 (some string) None & info [] ~docv:"OUTPUT_FILE") in
@@ -319,7 +342,7 @@ let setup_cli () =
     Cmd.v (Cmd.info "decrypt" ~doc:"Decrypt database") term
   in
 
-  [list_cmd; add_cmd; get_cmd; createdb_cmd; encrypt_cmd; decrypt_cmd]
+  [list_cmd; add_cmd; get_cmd; delete_cmd; createdb_cmd; encrypt_cmd; decrypt_cmd]
 
 (* Main execution *)
 let exec () =

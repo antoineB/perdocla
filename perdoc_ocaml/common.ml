@@ -400,6 +400,15 @@ let get_document db document_id : document option =
       }
   | exception _ -> None
 
+(* Removes a document and everything that references it (pages, tags,
+   inverted index entries). Returns [true] if a document was deleted. *)
+let delete_document db document_id : bool =
+  let id_param = [| Data.INT (Int64.of_int document_id) |] in
+  ignore (db_exec_update db "DELETE FROM page WHERE document_id = ?" id_param);
+  ignore (db_exec_update db "DELETE FROM tag_document WHERE document_id = ?" id_param);
+  ignore (db_exec_update db "DELETE FROM document_inverted_index WHERE document_id = ?" id_param);
+  db_exec_update db "DELETE FROM document WHERE id = ?" id_param > 0
+
 let create_database_schema db =
   let queries = [
     "CREATE TABLE IF NOT EXISTS document(

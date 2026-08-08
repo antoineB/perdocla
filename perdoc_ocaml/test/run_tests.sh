@@ -74,6 +74,7 @@ assert_contains "add tva pdf tagged 'guide,remboursement'" "$out" "Inserted docu
 
 guide_id=$("$BIN" list --filename "$GUIDE_PDF" --db "$DB" 2>&1 | cut -d: -f1)
 remb_id=$("$BIN" list --filename "$REMB_PDF" --db "$DB" 2>&1 | cut -d: -f1)
+tva_id=$("$BIN" list --filename "$TVA_PDF" --db "$DB" 2>&1 | cut -d: -f1)
 
 echo "== list =="
 out=$("$BIN" list --db "$DB" 2>&1)
@@ -121,6 +122,33 @@ assert_equal "re-adding an existing tag does not create a duplicate" "$tag_count
 "$BIN" get "$remb_id" --date 2024-03-21 --key "$KEY" --db "$DB" >/dev/null 2>&1
 stored_date=$(sqlite3 "$DB" "SELECT user_date FROM document WHERE id = $remb_id;")
 assert_equal "get --date updates the document's date" "$stored_date" "2024-03-21"
+
+echo "== delete =="
+page_count_before=$(sqlite3 "$DB" "SELECT COUNT(*) FROM page WHERE document_id = $tva_id;")
+assert_equal "tva document has a page before deletion" "$page_count_before" "1"
+
+out=$("$BIN" delete "$tva_id" --db "$DB" 2>&1)
+assert_contains "delete reports the document was deleted" "$out" "Deleted document $tva_id"
+
+out=$("$BIN" list --db "$DB" 2>&1)
+assert_line_count "list no longer shows the deleted document" "$out" 2
+if [[ "$out" == *"remboursement_de_tva.pdf"* ]]; then
+  ko "deleted tva pdf no longer appears in list"
+else
+  ok "deleted tva pdf no longer appears in list"
+fi
+
+page_count_after=$(sqlite3 "$DB" "SELECT COUNT(*) FROM page WHERE document_id = $tva_id;")
+assert_equal "delete removes the document's pages" "$page_count_after" "0"
+
+tag_document_count_after=$(sqlite3 "$DB" "SELECT COUNT(*) FROM tag_document WHERE document_id = $tva_id;")
+assert_equal "delete removes the document's tag associations" "$tag_document_count_after" "0"
+
+out=$("$BIN" get "$tva_id" --key "$KEY" --db "$DB" 2>&1)
+assert_contains "deleted document is no longer reachable via get" "$out" "No document with this id"
+
+out=$("$BIN" delete 999999 --db "$DB" 2>&1)
+assert_contains "delete with an unknown id reports not found" "$out" "No document with this id"
 
 echo
 echo "== summary: $pass passed, $fail failed =="
