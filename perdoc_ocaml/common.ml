@@ -193,11 +193,16 @@ let get_or_create_tag_key db master_key =
         | None -> failwith "Erreur de déchiffrement"))
   | exception _ -> failwith "Erreur de conversion SQL"
 
+(* Nonce derived from the tag key and plaintext so that the same tag always
+   encrypts to the same ciphertext: needed for exact-match search and for
+   [ON CONFLICT] dedup on the [tag.name] column. *)
+let tag_nonce tag_key tag =
+  String.sub Digestif.SHA256.(to_raw_string (digest_string (tag_key ^ tag))) 0 12
+
 let add_tag db tag master_key =
   let tag_key = get_or_create_tag_key db master_key in
   let cipher = Mirage_crypto.AES.GCM.of_secret tag_key in
-  let _ = Crypt.use_dev_urandom () in
-  let nonce = Mirage_crypto_rng.generate 12 in
+  let nonce = tag_nonce tag_key tag in
   let encrypted_tag = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce tag in
   let encrypted_tag_with_nonce = nonce ^ encrypted_tag in
   let _ = db_exec_update db "INSERT INTO tag(name) VALUES(?) ON CONFLICT DO NOTHING" [| Data.TEXT encrypted_tag_with_nonce |] in
@@ -245,12 +250,11 @@ let search_documents db search_text date mime filename tags master_key : documen
         add_join "tag_document AS td" "td.document_id = d.id";
         add_join "tag AS t" "t.id = td.tag_id";
         List.iter (fun tag ->
-            let _ = Crypt.use_dev_urandom () in
             let cipher = Mirage_crypto.AES.GCM.of_secret tag_key in
-            let nonce = Mirage_crypto_rng.generate 12 in
+            let nonce = tag_nonce tag_key tag in
             let encrypted_tag = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce tag in
             let encrypted_tag_with_nonce = nonce ^ encrypted_tag in
-            add_condition "t.name = ?" (Data.BLOB encrypted_tag_with_nonce) ~check_where:false
+            add_condition "t.name = ?" (Data.TEXT encrypted_tag_with_nonce) ~check_where:false
           ) tags;
     end;
 
