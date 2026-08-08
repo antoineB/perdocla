@@ -28,6 +28,7 @@ type get_command = {
   output : string option;
   consult : bool;
   add_page : string option;
+  reindex : bool;
   key : string;
 }
 
@@ -117,6 +118,14 @@ let run_get_command db (cmd : get_command) =
        let order = Common.add_page_to_document db doc.id page_filename cmd.key false in
        Printf.printf "Added page %s to document %d (order %d)\n" page_filename doc.id order
      | None -> ());
+
+    (* Handle reindex *)
+    if cmd.reindex then begin
+      if Common.reindex_document db doc.id cmd.key then
+        Printf.printf "Reindexed document %d\n" doc.id
+      else
+        Printf.printf "Document %d has no page to index\n" doc.id
+    end;
 
     (* Handle output *)
     (match cmd.output with
@@ -230,19 +239,20 @@ let setup_cli () =
     let output   = Arg.(value & opt (some string) None & info ["output"] ~docv:"OUTPUT" ~doc:"File where to write the content") in
     let consult  = Arg.(value & flag & info ["consult"] ~doc:"Consult file using default program") in
     let add_page = Arg.(value & opt (some string) None & info ["add-page"] ~docv:"FILE" ~doc:"Add a file as a new page of this document") in
+    let reindex  = Arg.(value & flag & info ["reindex"] ~doc:"Rebuild the inverted index for this document") in
     let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
 
-    let term = Term.(const (fun id tags date output consult add_page db_opt key_filename ->
+    let term = Term.(const (fun id tags date output consult add_page reindex db_opt key_filename ->
         let db = match db_opt with
           | Some db -> db
           | None -> failwith "Database file path is required"
         in
         let master_key = read_crypt_key key_filename in
-        let cmd = { id; tags; date; output; consult; add_page; key = master_key } in
+        let cmd = { id; tags; date; output; consult; add_page; reindex; key = master_key } in
         let db_conn = get_connection db in
         ignore (run_get_command db_conn cmd);
         0
-      ) $ id $ tags $ date $ output $ consult $ add_page $ db_arg $ key_filename)
+      ) $ id $ tags $ date $ output $ consult $ add_page $ reindex $ db_arg $ key_filename)
     in
     Cmd.v (Cmd.info "get" ~doc:"Get document") term
   in

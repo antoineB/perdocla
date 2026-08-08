@@ -216,6 +216,35 @@ let get_first_page db document_id : page option =
       }
   | exception _ -> None
 
+let get_pages db document_id : page list =
+  let results = db_exec_query db
+    "SELECT id, document_id, \"order\", binary, content_length, key
+     FROM page WHERE document_id = ? ORDER BY \"order\" ASC"
+    [| Data.INT (Int64.of_int document_id) |]
+  in
+  List.map (fun row ->
+      {
+        page_id = (match row.(0) |> Data.to_int with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        document_id = (match row.(1) |> Data.to_int with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        page_order = (match row.(2) |> Data.to_int with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        binary = (match row.(3) |> Data.to_string with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        content_length = (match row.(4) |> Data.to_int with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+        key = (match row.(5) |> Data.to_string with
+          | Some i -> i
+          | None -> failwith "Erreur de conversion SQL");
+      }
+    ) results
+
 let decrypt_page page master_key =
   let nonce = String.sub page.key 0 12 in
   let encrypted_key = String.sub page.key 12 (String.length page.key - 12) in
@@ -408,6 +437,49 @@ let delete_document db document_id : bool =
   ignore (db_exec_update db "DELETE FROM tag_document WHERE document_id = ?" id_param);
   ignore (db_exec_update db "DELETE FROM document_inverted_index WHERE document_id = ?" id_param);
   db_exec_update db "DELETE FROM document WHERE id = ?" id_param > 0
+
+(* Rebuilds the inverted index for a document from its stored (encrypted)
+   pages, replacing whatever was indexed for it before. Useful after the
+   extraction tooling changed, or after a document was added with
+   [--no-index]. Each page is decrypted to a temporary file (its own
+   extraction runs on disk, like at add time) and removed right after.
+   Returns [false] if the document doesn't exist or has no page. *)
+let reindex_document db document_id master_key =
+  match get_document db document_id, get_pages db document_id with
+  | None, _ | _, [] -> false
+  | Some doc, pages ->
+    ignore (db_exec_update db "DELETE FROM document_inverted_index WHERE document_id = ?"
+              [| Data.INT (Int64.of_int document_id) |]);
+    let index_salt = get_or_create_index_salt db master_key in
+    let ext =
+      try
+        let dot = String.rindex doc.filename '.' in
+        String.sub doc.filename dot (String.length doc.filename - dot)
+      with Not_found -> ""
+    in
+    List.iter (fun page ->
+        match decrypt_page page master_key with
+        | Error _ -> ()
+        | Ok content ->
+          let temp_file = Filename.temp_file "perdoc_reindex" ext in
+          let oc = open_out_bin temp_file in
+          output_string oc content;
+          close_out oc;
+          let text = Extract_text.extract_text temp_file French in
+          (try Unix.unlink temp_file with Unix.Unix_error _ -> ());
+          let words = Inverted_index.stem_text text French in
+          List.iter (fun (word, positions) ->
+              if String.length word > 1 then
+                let hmac_word = Digestif.SHA3_256.(to_raw_string (digest_string (index_salt ^ word))) in
+                let positions_json = Yojson.Safe.to_string (`List (List.map (fun p -> `Int p) positions)) in
+                ignore (db_exec_update db
+                  "INSERT INTO document_inverted_index(document_id, word, positions)
+                   VALUES(?, ?, ?)
+                   ON CONFLICT(document_id, word) DO UPDATE SET positions = excluded.positions"
+                  [| Data.INT (Int64.of_int document_id); Data.BLOB hmac_word; Data.TEXT positions_json |])
+            ) words
+      ) pages;
+    true
 
 let create_database_schema db =
   let queries = [
