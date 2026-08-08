@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Integration tests for the perdoc CLI: createdb, add (with tags), get and list.
+# Does NOT exercise the "encrypt"/"decrypt" subcommands.
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+BIN="$ROOT_DIR/_build/default/main.exe"
+
+GUIDE_PDF="$SCRIPT_DIR/guide_pratique_facturation_electronique.pdf"
+REMB_PDF="$SCRIPT_DIR/pas_a_pas_aide_carburant_travailleurs_grands_rouleurs.pdf"
+TVA_PDF="$SCRIPT_DIR/remboursement_de_tva.pdf"
+
+WORKDIR="$(mktemp -d)"
+DB="$WORKDIR/test.db"
+KEY="$WORKDIR/test.key"
+trap 'rm -rf "$WORKDIR"' EXIT
+
+pass=0
+fail=0
+
+ok() { pass=$((pass + 1)); echo "  OK   - $1"; }
+ko() { fail=$((fail + 1)); echo "  FAIL - $1"; }
+
+assert_contains() {
+  local desc="$1" haystack="$2" needle="$3"
+  if [[ "$haystack" == *"$needle"* ]]; then
+    ok "$desc"
+  else
+    ko "$desc (expected to contain \"$needle\", got: $haystack)"
+  fi
+}
+
+assert_line_count() {
+  local desc="$1" haystack="$2" expected="$3"
+  local count=0
+  [[ -n "$haystack" ]] && count=$(printf '%s\n' "$haystack" | grep -c .)
+  if [[ "$count" -eq "$expected" ]]; then
+    ok "$desc"
+  else
+    ko "$desc (expected $expected line(s), got $count: $haystack)"
+  fi
+}
+
+assert_equal() {
+  local desc="$1" actual="$2" expected="$3"
+  if [[ "$actual" == "$expected" ]]; then
+    ok "$desc"
+  else
+    ko "$desc (expected \"$expected\", got \"$actual\")"
+  fi
+}
+
+echo "== build =="
+(cd "$ROOT_DIR" && dune build) || { echo "build failed"; exit 1; }
+
+echo "== setup =="
+"$BIN" createdb --db "$DB" >/dev/null 2>&1
+[[ -f "$DB" ]] && ok "createdb creates the database file" || ko "createdb creates the database file"
+
+# 32 raw bytes is a valid key file (no hex-encoding required, see Crypt.read_key_file).
+head -c 32 /dev/urandom > "$KEY"
+assert_equal "generated key file is 32 bytes" "$(stat -c%s "$KEY")" "32"
+
+echo "== add =="
+out=$("$BIN" add "$GUIDE_PDF" --tags guide --key "$KEY" --db "$DB" --no-index 2>&1)
+assert_contains "add guide pdf tagged 'guide'" "$out" "Inserted document $GUIDE_PDF"
+
+out=$("$BIN" add "$REMB_PDF" --tags guide,remboursement --key "$KEY" --db "$DB" --no-index 2>&1)
+assert_contains "add remboursement pdf tagged 'guide,remboursement'" "$out" "Inserted document $REMB_PDF"
+
+out=$("$BIN" add "$TVA_PDF" --tags guide,remboursement --key "$KEY" --db "$DB" --no-index 2>&1)
+assert_contains "add tva pdf tagged 'guide,remboursement'" "$out" "Inserted document $TVA_PDF"
+
+guide_id=$("$BIN" list --filename "$GUIDE_PDF" --db "$DB" 2>&1 | cut -d: -f1)
+remb_id=$("$BIN" list --filename "$REMB_PDF" --db "$DB" 2>&1 | cut -d: -f1)
+
+echo "== list =="
+out=$("$BIN" list --db "$DB" 2>&1)
+assert_line_count "list with no filter returns all three documents" "$out" 3
+assert_contains "list shows the guide pdf" "$out" "guide_pratique_facturation_electronique.pdf"
+assert_contains "list shows the carburant pdf" "$out" "pas_a_pas_aide_carburant_travailleurs_grands_rouleurs.pdf"
+assert_contains "list shows the tva pdf" "$out" "remboursement_de_tva.pdf"
+
+out=$("$BIN" list --filename "$GUIDE_PDF" --db "$DB" 2>&1)
+assert_line_count "list --filename matches exactly one document" "$out" 1
+
+out=$("$BIN" list --tags guide --key "$KEY" --db "$DB" 2>&1)
+assert_line_count "list --tags guide returns all three documents" "$out" 3
+
+out=$("$BIN" list --tags remboursement --key "$KEY" --db "$DB" 2>&1)
+assert_line_count "list --tags remboursement returns two documents" "$out" 2
+assert_contains "list --tags remboursement returns the carburant pdf" "$out" "pas_a_pas_aide_carburant_travailleurs_grands_rouleurs.pdf"
+assert_contains "list --tags remboursement returns the tva pdf" "$out" "remboursement_de_tva.pdf"
+
+out=$("$BIN" list --tags guide,remboursement --key "$KEY" --db "$DB" 2>&1)
+assert_line_count "list --tags guide,remboursement (AND) returns two documents" "$out" 2
+assert_contains "list --tags guide,remboursement returns the carburant pdf" "$out" "pas_a_pas_aide_carburant_travailleurs_grands_rouleurs.pdf"
+assert_contains "list --tags guide,remboursement returns the tva pdf" "$out" "remboursement_de_tva.pdf"
+
+out=$("$BIN" list --tags nope --key "$KEY" --db "$DB" 2>&1)
+assert_line_count "list --tags nope returns no document" "$out" 0
+
+echo "== get =="
+out=$("$BIN" get "$guide_id" --key "$KEY" --db "$DB" 2>&1)
+assert_contains "get returns the guide document" "$out" "guide_pratique_facturation_electronique.pdf"
+
+out=$("$BIN" get 999999 --key "$KEY" --db "$DB" 2>&1)
+assert_contains "get with an unknown id reports not found" "$out" "No document with this id"
+
+"$BIN" get "$guide_id" --tags urgent --key "$KEY" --db "$DB" >/dev/null 2>&1
+out=$("$BIN" list --tags urgent --key "$KEY" --db "$DB" 2>&1)
+assert_line_count "get --tags adds a new tag, visible via list --tags" "$out" 1
+assert_contains "the newly tagged document is the guide pdf" "$out" "guide_pratique_facturation_electronique.pdf"
+
+tag_count_before=$(sqlite3 "$DB" "SELECT COUNT(*) FROM tag;")
+"$BIN" get "$guide_id" --tags urgent --key "$KEY" --db "$DB" >/dev/null 2>&1
+tag_count_after=$(sqlite3 "$DB" "SELECT COUNT(*) FROM tag;")
+assert_equal "re-adding an existing tag does not create a duplicate" "$tag_count_after" "$tag_count_before"
+
+"$BIN" get "$remb_id" --date 2024-03-21 --key "$KEY" --db "$DB" >/dev/null 2>&1
+stored_date=$(sqlite3 "$DB" "SELECT user_date FROM document WHERE id = $remb_id;")
+assert_equal "get --date updates the document's date" "$stored_date" "2024-03-21"
+
+echo
+echo "== summary: $pass passed, $fail failed =="
+[[ "$fail" -eq 0 ]] && exit 0 || exit 1

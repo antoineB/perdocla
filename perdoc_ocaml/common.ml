@@ -247,14 +247,19 @@ let search_documents db search_text date mime filename tags master_key : documen
       | None -> failwith "No master key provided"
       | Some master_key ->
         let tag_key = get_or_create_tag_key db master_key in
-        add_join "tag_document AS td" "td.document_id = d.id";
-        add_join "tag AS t" "t.id = td.tag_id";
-        List.iter (fun tag ->
+        (* Each tag needs its own tag_document/tag join pair: a single shared
+           join can only ever match one tag name per document row, which
+           would make requiring several tags at once (AND) impossible. *)
+        List.iteri (fun i tag ->
             let cipher = Mirage_crypto.AES.GCM.of_secret tag_key in
             let nonce = tag_nonce tag_key tag in
             let encrypted_tag = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce tag in
             let encrypted_tag_with_nonce = nonce ^ encrypted_tag in
-            add_condition "t.name = ?" (Data.TEXT encrypted_tag_with_nonce) ~check_where:false
+            let td = Printf.sprintf "td%d" i in
+            let t = Printf.sprintf "t%d" i in
+            add_join (Printf.sprintf "tag_document AS %s" td) (Printf.sprintf "%s.document_id = d.id" td);
+            add_join (Printf.sprintf "tag AS %s" t) (Printf.sprintf "%s.id = %s.tag_id AND %s.name = ?" t td t);
+            params := Data.TEXT encrypted_tag_with_nonce :: !params
           ) tags;
     end;
 
@@ -415,6 +420,6 @@ let consult_document db doc master_key =
   | Error e -> Error e
 
 let check_date (date : string) =
-  let re = Str.regexp "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" in
+  let re = Str.regexp "^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$" in
   if not (Str.string_match re date 0) then
     failwith "Date mauvais format"
