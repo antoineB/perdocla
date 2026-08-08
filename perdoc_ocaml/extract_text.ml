@@ -27,7 +27,10 @@ let command_available cmd =
   with _ -> false
 
 let tesseract_extract filename language =
-  if not (command_available "tesseract") then ""
+  if not (command_available "tesseract") then begin
+    Printf.eprintf "Warning: tesseract is not installed, cannot extract text from %s\n%!" filename;
+    ""
+  end
   else begin
     let lang_code = match language with
       | Inverted_index.French  -> "fra"
@@ -37,7 +40,10 @@ let tesseract_extract filename language =
   end
 
 let mutool_convert filename language =
-  if not (command_available "mutool") then ""
+  if not (command_available "mutool") then begin
+    Printf.eprintf "Warning: mutool is not installed, cannot extract text from %s\n%!" filename;
+    ""
+  end
   else begin
     let dir = Filename.temp_file "perdoc" "pdf" in
     Unix.unlink dir;

@@ -196,6 +196,7 @@ let get_or_create_tag_key db master_key =
 let add_tag db tag master_key =
   let tag_key = get_or_create_tag_key db master_key in
   let cipher = Mirage_crypto.AES.GCM.of_secret tag_key in
+  let _ = Crypt.use_dev_urandom () in
   let nonce = Mirage_crypto_rng.generate 12 in
   let encrypted_tag = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce tag in
   let encrypted_tag_with_nonce = nonce ^ encrypted_tag in

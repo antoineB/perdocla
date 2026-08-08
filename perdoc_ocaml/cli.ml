@@ -47,7 +47,7 @@ let rec add_command_walk_tree db filename tags master_key no_index =
         String.sub filename 0 (String.length filename - 1)
       else filename
     in
-    if Filename.basename filename = ".git" then
+    if String.starts_with ~prefix:"." (Filename.basename filename) then
       Ok ()
     else begin
       let entries = Sys.readdir filename in
