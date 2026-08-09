@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Integration tests for the perdoc CLI: createdb, add (with tags), get, list,
-# merge and delete.
+# tags, merge and delete.
 # Does NOT exercise the "encrypt"/"decrypt" subcommands.
 set -uo pipefail
 
@@ -102,6 +102,12 @@ assert_contains "list --tags guide,remboursement returns the tva pdf" "$out" "re
 
 out=$("$BIN" list --tags nope --key "$KEY" --db "$DB" 2>&1)
 assert_line_count "list --tags nope returns no document" "$out" 0
+
+echo "== tags =="
+out=$("$BIN" tags --key "$KEY" --db "$DB" 2>&1)
+assert_line_count "tags lists the two distinct tags" "$out" 2
+assert_contains "tags shows 'guide' used by three documents" "$out" "guide (3)"
+assert_contains "tags shows 'remboursement' used by two documents" "$out" "remboursement (2)"
 
 echo "== get =="
 out=$("$BIN" get "$guide_id" --key "$KEY" --db "$DB" 2>&1)

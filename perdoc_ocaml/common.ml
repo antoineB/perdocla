@@ -316,6 +316,33 @@ let add_tag_to_document db document_id tag master_key =
         [| Data.INT (Int64.of_int tag_id); Data.INT (Int64.of_int document_id) |])
   | None -> ()
 
+(* Tag names are stored encrypted (see [add_tag]); listing them back requires
+   decrypting each one with the tag key. The nonce used for each tag is
+   stored alongside its ciphertext, so no plaintext guess is needed. *)
+let list_tags db master_key =
+  let tag_key = get_or_create_tag_key db master_key in
+  let cipher = Mirage_crypto.AES.GCM.of_secret tag_key in
+  let rows = db_exec_query db
+    "SELECT tag.name, COUNT(tag_document.document_id) FROM tag \
+     LEFT JOIN tag_document ON tag_document.tag_id = tag.id \
+     GROUP BY tag.id" [||]
+  in
+  List.filter_map (fun row ->
+      match row.(0) |> Data.to_string with
+      | None -> None
+      | Some encrypted_tag_with_nonce ->
+        let nonce = String.sub encrypted_tag_with_nonce 0 12 in
+        let encrypted_tag =
+          String.sub encrypted_tag_with_nonce 12 (String.length encrypted_tag_with_nonce - 12)
+        in
+        (match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:cipher ~nonce encrypted_tag with
+         | None -> None
+         | Some tag ->
+           let count = row.(1) |> Data.to_int |> Option.value ~default:0 in
+           Some (tag, count))
+    ) rows
+  |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+
 let update_date_to_document db document_id (date : string) =
   ignore (db_exec_update db "UPDATE document SET user_date = ? WHERE id = ?"
     [| Data.TEXT date; Data.INT (Int64.of_int document_id) |])

@@ -144,6 +144,11 @@ let run_get_command db (cmd : get_command) =
     else
       Ok ()
 
+(* Tags command implementation *)
+let run_tags_command db master_key =
+  let tags = Common.list_tags db master_key in
+  List.iter (fun (name, count) -> Printf.printf "%s (%d)\n" name count) tags
+
 (* Delete command implementation *)
 let run_delete_command db (id : int) =
   if Common.delete_document db id then
@@ -214,6 +219,23 @@ let setup_cli () =
       ) $ search $ date $ mime $ filename $ tags $ db_arg $ key_filename)
     in
     Cmd.v (Cmd.info "list" ~doc:"List documents") term
+  in
+
+  let tags_cmd =
+    let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
+
+    let term = Term.(const (fun db_opt key_filename ->
+        let db = match db_opt with
+          | Some db -> db
+          | None -> failwith "Database file path is required"
+        in
+        let master_key = read_crypt_key key_filename in
+        let db_conn = get_connection db in
+        run_tags_command db_conn master_key;
+        0
+      ) $ db_arg $ key_filename)
+    in
+    Cmd.v (Cmd.info "tags" ~doc:"List tags, with the number of documents using each") term
   in
 
   let add_cmd =
@@ -383,7 +405,7 @@ let setup_cli () =
     Cmd.v (Cmd.info "decrypt" ~doc:"Decrypt database") term
   in
 
-  [list_cmd; add_cmd; get_cmd; delete_cmd; merge_cmd; createdb_cmd; encrypt_cmd; decrypt_cmd]
+  [list_cmd; add_cmd; get_cmd; tags_cmd; delete_cmd; merge_cmd; createdb_cmd; encrypt_cmd; decrypt_cmd]
 
 (* Main execution *)
 let exec () =
