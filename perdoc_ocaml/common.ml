@@ -316,9 +316,16 @@ let add_tag_to_document db document_id tag master_key =
         [| Data.INT (Int64.of_int tag_id); Data.INT (Int64.of_int document_id) |])
   | None -> ()
 
-(* Tag names are stored encrypted (see [add_tag]); listing them back requires
-   decrypting each one with the tag key. The nonce used for each tag is
-   stored alongside its ciphertext, so no plaintext guess is needed. *)
+(* Tag names are stored encrypted (see [add_tag]); the nonce used for each
+   one is stored alongside its ciphertext (see [get_or_create_tag_key]), so
+   decrypting back never needs to guess the plaintext first. *)
+let decrypt_tag_name cipher encrypted_tag_with_nonce =
+  let nonce = String.sub encrypted_tag_with_nonce 0 12 in
+  let encrypted_tag =
+    String.sub encrypted_tag_with_nonce 12 (String.length encrypted_tag_with_nonce - 12)
+  in
+  Mirage_crypto.AES.GCM.authenticate_decrypt ~key:cipher ~nonce encrypted_tag
+
 let list_tags db master_key =
   let tag_key = get_or_create_tag_key db master_key in
   let cipher = Mirage_crypto.AES.GCM.of_secret tag_key in
@@ -331,17 +338,143 @@ let list_tags db master_key =
       match row.(0) |> Data.to_string with
       | None -> None
       | Some encrypted_tag_with_nonce ->
-        let nonce = String.sub encrypted_tag_with_nonce 0 12 in
-        let encrypted_tag =
-          String.sub encrypted_tag_with_nonce 12 (String.length encrypted_tag_with_nonce - 12)
-        in
-        (match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:cipher ~nonce encrypted_tag with
+        (match decrypt_tag_name cipher encrypted_tag_with_nonce with
          | None -> None
          | Some tag ->
            let count = row.(1) |> Data.to_int |> Option.value ~default:0 in
            Some (tag, count))
     ) rows
   |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+
+(* --- TF-IDF tag suggestion ---
+   Each tag's documents are pooled into one pseudo-document, giving a
+   TF-IDF vector per tag; a candidate document gets its own TF-IDF vector
+   the same way. Cosine similarity between the two then ranks how well a
+   tag's vocabulary matches the document's. [word] below is always the
+   HMAC'd stem stored in [document_inverted_index], never plaintext. *)
+
+let index_term_count positions_json =
+  match Yojson.Safe.from_string positions_json with
+  | `List positions -> List.length positions
+  | _ -> 0
+
+let document_term_frequencies db document_id =
+  let rows = db_exec_query db
+      "SELECT word, positions FROM document_inverted_index WHERE document_id = ?"
+      [| Data.INT (Int64.of_int document_id) |]
+  in
+  List.filter_map (fun row ->
+      match row.(0) |> Data.to_string, row.(1) |> Data.to_string with
+      | Some word, Some positions -> Some (word, index_term_count positions)
+      | _ -> None
+    ) rows
+
+let tag_term_frequencies db tag_id =
+  let rows = db_exec_query db
+      "SELECT dii.word, dii.positions
+       FROM document_inverted_index AS dii
+       JOIN tag_document AS td ON td.document_id = dii.document_id
+       WHERE td.tag_id = ?"
+      [| Data.INT (Int64.of_int tag_id) |]
+  in
+  let counts : (string, int) Hashtbl.t = Hashtbl.create 64 in
+  List.iter (fun row ->
+      match row.(0) |> Data.to_string, row.(1) |> Data.to_string with
+      | Some word, Some positions ->
+        let count = index_term_count positions in
+        let current = Option.value ~default:0 (Hashtbl.find_opt counts word) in
+        Hashtbl.replace counts word (current + count)
+      | _ -> ()
+    ) rows;
+  Hashtbl.fold (fun word count acc -> (word, count) :: acc) counts []
+
+(* Number of distinct documents each of [words] occurs in, i.e. the raw
+   material for their inverse document frequency. *)
+let document_frequencies db words =
+  if words = [] then []
+  else
+    let placeholders = String.concat ", " (List.map (fun _ -> "?") words) in
+    let rows = db_exec_query db
+        (Printf.sprintf
+           "SELECT word, COUNT(DISTINCT document_id) FROM document_inverted_index \
+            WHERE word IN (%s) GROUP BY word"
+           placeholders)
+        (Array.of_list (List.map (fun w -> Data.BLOB w) words))
+    in
+    List.filter_map (fun row ->
+        match row.(0) |> Data.to_string, row.(1) |> Data.to_int with
+        | Some word, Some df -> Some (word, df)
+        | _ -> None
+      ) rows
+
+let indexed_document_count db =
+  match db_exec_query db "SELECT COUNT(DISTINCT document_id) FROM document_inverted_index" [||] with
+  | row :: _ -> Option.value ~default:0 (row.(0) |> Data.to_int)
+  | [] -> 0
+
+let tfidf_vector term_frequencies df_of total_documents =
+  List.filter_map (fun (word, tf) ->
+      match Hashtbl.find_opt df_of word with
+      | None | Some 0 -> None
+      | Some df ->
+        let idf = log (float_of_int total_documents /. float_of_int df) in
+        Some (word, float_of_int tf *. idf)
+    ) term_frequencies
+
+let cosine_similarity vector_a vector_b =
+  let table_b = Hashtbl.create (List.length vector_b) in
+  List.iter (fun (word, v) -> Hashtbl.replace table_b word v) vector_b;
+  let dot = List.fold_left (fun acc (word, v) ->
+      match Hashtbl.find_opt table_b word with
+      | Some v2 -> acc +. (v *. v2)
+      | None -> acc
+    ) 0. vector_a
+  in
+  let norm vector = sqrt (List.fold_left (fun acc (_, v) -> acc +. (v *. v)) 0. vector) in
+  let norm_a = norm vector_a and norm_b = norm vector_b in
+  if norm_a = 0. || norm_b = 0. then 0.
+  else dot /. (norm_a *. norm_b)
+
+(* Ranks every tag not already on [document_id] by TF-IDF cosine similarity
+   to it, highest first. Requires the document to have been indexed (i.e.
+   not added with [--no-index]) and at least one existing tag to already
+   have indexed documents of its own. *)
+let suggest_tags_for_document db document_id master_key =
+  let doc_tf = document_term_frequencies db document_id in
+  if doc_tf = [] then []
+  else begin
+    let tag_key = get_or_create_tag_key db master_key in
+    let cipher = Mirage_crypto.AES.GCM.of_secret tag_key in
+    let total_documents = indexed_document_count db in
+    let already_tagged =
+      db_exec_query db "SELECT tag_id FROM tag_document WHERE document_id = ?"
+        [| Data.INT (Int64.of_int document_id) |]
+      |> List.filter_map (fun row -> row.(0) |> Data.to_int)
+    in
+    let tag_rows = db_exec_query db "SELECT id, name FROM tag" [||] in
+    List.filter_map (fun row ->
+        match row.(0) |> Data.to_int, row.(1) |> Data.to_string with
+        | Some tag_id, Some encrypted_name when not (List.mem tag_id already_tagged) ->
+          let tag_tf = tag_term_frequencies db tag_id in
+          if tag_tf = [] then None
+          else begin
+            let words =
+              List.sort_uniq compare (List.map fst doc_tf @ List.map fst tag_tf)
+            in
+            let df_of = Hashtbl.create (List.length words) in
+            List.iter (fun (word, df) -> Hashtbl.replace df_of word df)
+              (document_frequencies db words);
+            let doc_vector = tfidf_vector doc_tf df_of total_documents in
+            let tag_vector = tfidf_vector tag_tf df_of total_documents in
+            let score = cosine_similarity doc_vector tag_vector in
+            (match decrypt_tag_name cipher encrypted_name with
+             | Some tag when score > 0. -> Some (tag, score)
+             | _ -> None)
+          end
+        | _ -> None
+      ) tag_rows
+    |> List.sort (fun (_, a) (_, b) -> compare b a)
+  end
 
 let update_date_to_document db document_id (date : string) =
   ignore (db_exec_update db "UPDATE document SET user_date = ? WHERE id = ?"

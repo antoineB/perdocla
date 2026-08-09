@@ -149,6 +149,24 @@ let run_tags_command db master_key =
   let tags = Common.list_tags db master_key in
   List.iter (fun (name, count) -> Printf.printf "%s (%d)\n" name count) tags
 
+(* Suggest-tags command implementation *)
+let run_suggest_tags_command db id master_key limit threshold =
+  match Common.get_document db id with
+  | None -> Printf.printf "No document with this id\n"
+  | Some _ ->
+    let suggestions =
+      Common.suggest_tags_for_document db id master_key
+      |> List.filter (fun (_, score) -> score >= threshold)
+    in
+    let suggestions = match limit with
+      | Some n -> List.filteri (fun i _ -> i < n) suggestions
+      | None -> suggestions
+    in
+    if suggestions = [] then
+      Printf.printf "No tag suggestion for document %d\n" id
+    else
+      List.iter (fun (tag, score) -> Printf.printf "%s (%.2f)\n" tag score) suggestions
+
 (* Delete command implementation *)
 let run_delete_command db (id : int) =
   if Common.delete_document db id then
@@ -236,6 +254,26 @@ let setup_cli () =
       ) $ db_arg $ key_filename)
     in
     Cmd.v (Cmd.info "tags" ~doc:"List tags, with the number of documents using each") term
+  in
+
+  let suggest_tags_cmd =
+    let id        = Arg.(required & pos 0 (some int) None & info [] ~docv:"ID") in
+    let limit     = Arg.(value & opt (some int) None & info ["limit"] ~docv:"N" ~doc:"Maximum number of suggestions to show") in
+    let threshold = Arg.(value & opt float 0.05 & info ["threshold"] ~docv:"SCORE" ~doc:"Minimum cosine-similarity score (0-1) for a tag to be suggested") in
+    let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
+
+    let term = Term.(const (fun id limit threshold db_opt key_filename ->
+        let db = match db_opt with
+          | Some db -> db
+          | None -> failwith "Database file path is required"
+        in
+        let master_key = read_crypt_key key_filename in
+        let db_conn = get_connection db in
+        run_suggest_tags_command db_conn id master_key limit threshold;
+        0
+      ) $ id $ limit $ threshold $ db_arg $ key_filename)
+    in
+    Cmd.v (Cmd.info "suggest-tags" ~doc:"Suggest tags for a document, ranked by TF-IDF cosine similarity to documents already carrying each tag") term
   in
 
   let add_cmd =
@@ -405,7 +443,7 @@ let setup_cli () =
     Cmd.v (Cmd.info "decrypt" ~doc:"Decrypt database") term
   in
 
-  [list_cmd; add_cmd; get_cmd; tags_cmd; delete_cmd; merge_cmd; createdb_cmd; encrypt_cmd; decrypt_cmd]
+  [list_cmd; add_cmd; get_cmd; tags_cmd; suggest_tags_cmd; delete_cmd; merge_cmd; createdb_cmd; encrypt_cmd; decrypt_cmd]
 
 (* Main execution *)
 let exec () =

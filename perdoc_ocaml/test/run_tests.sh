@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Integration tests for the perdoc CLI: createdb, add (with tags), get, list,
-# tags, merge and delete.
+# tags, suggest-tags, merge and delete.
 # Does NOT exercise the "encrypt"/"decrypt" subcommands.
 set -uo pipefail
 
@@ -202,6 +202,49 @@ assert_contains "deleted document is no longer reachable via get" "$out" "No doc
 
 out=$("$BIN" delete 999999 --db "$DB" 2>&1)
 assert_contains "delete with an unknown id reports not found" "$out" "No document with this id"
+
+echo "== suggest-tags =="
+out=$("$BIN" suggest-tags 999999 --key "$KEY" --db "$DB" 2>&1)
+assert_contains "suggest-tags with an unknown id reports not found" "$out" "No document with this id"
+
+# guide_id already carries tags "guide" and "urgent" (added earlier); a
+# document is never a suggestion for a tag it already has, regardless of
+# any text-similarity score, so those two must never appear in its own
+# suggestions.
+out=$("$BIN" suggest-tags "$guide_id" --key "$KEY" --db "$DB" --threshold 0 2>&1)
+if [[ "$out" == *"guide ("* || "$out" == *"urgent ("* ]]; then
+  ko "suggest-tags never re-suggests a tag already on the document (got: $out)"
+else
+  ok "suggest-tags never re-suggests a tag already on the document"
+fi
+
+out=$("$BIN" suggest-tags "$guide_id" --key "$KEY" --db "$DB" --threshold 1.1 2>&1)
+assert_contains "suggest-tags with an unreachable threshold suggests nothing" "$out" "No tag suggestion for document $guide_id"
+
+out=$("$BIN" suggest-tags "$guide_id" --key "$KEY" --db "$DB" --threshold 0 --limit 1 2>&1)
+suggestion_lines=0
+[[ -n "$out" ]] && suggestion_lines=$(printf '%s\n' "$out" | grep -c .)
+if [[ "$suggestion_lines" -le 1 ]]; then
+  ok "suggest-tags --limit 1 returns at most one suggestion"
+else
+  ko "suggest-tags --limit 1 returns at most one suggestion (got $suggestion_lines lines: $out)"
+fi
+
+# Add a second, indexed, differently-tagged document topically close to the
+# guide pdf, then ask for suggestions on a fresh indexed/untagged document:
+# exercises the real TF-IDF ranking path end-to-end without asserting on
+# exact OCR'd vocabulary (which depends on the installed tesseract/mutool).
+"$BIN" add "$REMB_PDF" --tags fiscal --key "$KEY" --db "$DB" >/dev/null 2>&1
+out=$("$BIN" add "$TVA_PDF" --key "$KEY" --db "$DB" 2>&1)
+assert_contains "add tva pdf again, indexed and untagged, for suggest-tags" "$out" "Inserted document $TVA_PDF"
+tva2_id=$("$BIN" list --filename "$TVA_PDF" --db "$DB" 2>&1 | cut -d: -f1)
+
+out=$("$BIN" suggest-tags "$tva2_id" --key "$KEY" --db "$DB" --threshold 0 2>&1)
+if [[ "$out" == *"Fatal error"* || "$out" == *"Exception"* ]]; then
+  ko "suggest-tags runs without crashing on a fresh indexed document (got: $out)"
+else
+  ok "suggest-tags runs without crashing on a fresh indexed document"
+fi
 
 echo
 echo "== summary: $pass passed, $fail failed =="
