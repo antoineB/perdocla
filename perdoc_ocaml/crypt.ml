@@ -46,18 +46,23 @@ let decrypt_file filename key =
     | Some plaintext -> Ok plaintext
     | None -> Error "decryption failed"
 
-(* Key file reading *)
-let read_key_file filename =
-  let content = read_file filename in
+(* Parses a key given either as hex-encoded text or as 32 raw bytes
+   (the two forms accepted in key files, also used for a key typed
+   directly by a user). [what] names the source in the error message. *)
+let parse_key ~what content =
   try
     let hex = Hex.of_string content in
     let key = Hex.to_cstruct hex in
     if Cstruct.length key = 32 then
       Ok (Cstruct.to_string key)
     else
-      Error (Printf.sprintf "The file %s should be 32 bytes length" filename)
+      Error (Printf.sprintf "%s should be 32 bytes length" what)
   with _ ->
     if String.length content = 32 then
       Ok content
     else
-      Error (Printf.sprintf "The file %s should be 32 bytes length" filename)
+      Error (Printf.sprintf "%s should be 32 bytes length" what)
+
+(* Key file reading *)
+let read_key_file filename =
+  parse_key ~what:(Printf.sprintf "The file %s" filename) (read_file filename)

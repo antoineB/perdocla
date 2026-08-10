@@ -244,7 +244,7 @@ let insert_document db filename master_key no_index =
 
       let _ = db_exec_update db
         "INSERT INTO document(filename, mime_type) VALUES(?, ?)"
-        [| Data.TEXT filename; Data.TEXT mimetype |]
+        [| Data.TEXT (Filename.basename filename); Data.TEXT mimetype |]
       in
       let id = last_insert_rowid db |> Int64.to_int in
 
@@ -662,7 +662,7 @@ let search_documents db search_text date mime filename tags master_key : documen
     end;
 
   (match filename with
-   | Some f -> add_condition "d.filename = ?" (Data.TEXT f)
+   | Some f -> add_condition "d.filename LIKE ?" (Data.TEXT ("%" ^ f ^ "%"))
    | None -> ());
 
   (match mime with

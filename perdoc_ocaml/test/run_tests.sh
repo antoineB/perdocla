@@ -12,10 +12,22 @@ GUIDE_PDF="$SCRIPT_DIR/guide_pratique_facturation_electronique.pdf"
 REMB_PDF="$SCRIPT_DIR/pas_a_pas_aide_carburant_travailleurs_grands_rouleurs.pdf"
 TVA_PDF="$SCRIPT_DIR/remboursement_de_tva.pdf"
 
+# document.filename only ever stores the basename (see common.ml's
+# insert_document), so --filename lookups must match on that, not the full
+# path used with `add`.
+GUIDE_NAME="$(basename "$GUIDE_PDF")"
+REMB_NAME="$(basename "$REMB_PDF")"
+TVA_NAME="$(basename "$TVA_PDF")"
+
 WORKDIR="$(mktemp -d)"
 DB="$WORKDIR/test.db"
 KEY="$WORKDIR/test.key"
 trap 'rm -rf "$WORKDIR"' EXIT
+
+# Every command below passes --db explicitly, which now also remembers the
+# path in the XDG config; redirect that to the workdir so running the tests
+# never touches the real user's ~/.config/perdoc/config.json.
+export XDG_CONFIG_HOME="$WORKDIR/config"
 
 pass=0
 fail=0
@@ -73,9 +85,9 @@ assert_contains "add remboursement pdf tagged 'guide,remboursement'" "$out" "Ins
 out=$("$BIN" add "$TVA_PDF" --tags guide,remboursement --key "$KEY" --db "$DB" --no-index 2>&1)
 assert_contains "add tva pdf tagged 'guide,remboursement'" "$out" "Inserted document $TVA_PDF"
 
-guide_id=$("$BIN" list --filename "$GUIDE_PDF" --db "$DB" 2>&1 | cut -d: -f1)
-remb_id=$("$BIN" list --filename "$REMB_PDF" --db "$DB" 2>&1 | cut -d: -f1)
-tva_id=$("$BIN" list --filename "$TVA_PDF" --db "$DB" 2>&1 | cut -d: -f1)
+guide_id=$("$BIN" list --filename "$GUIDE_NAME" --db "$DB" 2>&1 | cut -d: -f1)
+remb_id=$("$BIN" list --filename "$REMB_NAME" --db "$DB" 2>&1 | cut -d: -f1)
+tva_id=$("$BIN" list --filename "$TVA_NAME" --db "$DB" 2>&1 | cut -d: -f1)
 
 echo "== list =="
 out=$("$BIN" list --db "$DB" 2>&1)
@@ -84,7 +96,7 @@ assert_contains "list shows the guide pdf" "$out" "guide_pratique_facturation_el
 assert_contains "list shows the carburant pdf" "$out" "pas_a_pas_aide_carburant_travailleurs_grands_rouleurs.pdf"
 assert_contains "list shows the tva pdf" "$out" "remboursement_de_tva.pdf"
 
-out=$("$BIN" list --filename "$GUIDE_PDF" --db "$DB" 2>&1)
+out=$("$BIN" list --filename "$GUIDE_NAME" --db "$DB" 2>&1)
 assert_line_count "list --filename matches exactly one document" "$out" 1
 
 out=$("$BIN" list --tags guide --key "$KEY" --db "$DB" 2>&1)
@@ -237,7 +249,7 @@ fi
 "$BIN" add "$REMB_PDF" --tags fiscal --key "$KEY" --db "$DB" >/dev/null 2>&1
 out=$("$BIN" add "$TVA_PDF" --key "$KEY" --db "$DB" 2>&1)
 assert_contains "add tva pdf again, indexed and untagged, for suggest-tags" "$out" "Inserted document $TVA_PDF"
-tva2_id=$("$BIN" list --filename "$TVA_PDF" --db "$DB" 2>&1 | cut -d: -f1)
+tva2_id=$("$BIN" list --filename "$TVA_NAME" --db "$DB" 2>&1 | cut -d: -f1)
 
 out=$("$BIN" suggest-tags "$tva2_id" --key "$KEY" --db "$DB" --threshold 0 2>&1)
 if [[ "$out" == *"Fatal error"* || "$out" == *"Exception"* ]]; then

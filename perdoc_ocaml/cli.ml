@@ -197,6 +197,27 @@ let get_connection db_name =
   else
     Sqlite3.db_open db_name
 
+(* [--db] is optional: when omitted, falls back to the database remembered
+   in the XDG config (see config.ml), written there the last time --db was
+   passed. Fails with a clear message if neither is usable. *)
+let resolve_db_path db_opt =
+  match db_opt with
+  | Some path ->
+    Config.save_db_path path;
+    path
+  | None -> (
+    match Config.read_db_path () with
+    | Some path when Sys.file_exists path && not (Sys.is_directory path) -> path
+    | Some path ->
+      failwith
+        (Printf.sprintf "No database specified: pass --db. The database remembered in %s does not exist: %s"
+           (Config.config_file_path ()) path)
+    | None ->
+      failwith
+        (Printf.sprintf
+           "No database specified: pass --db, or run once with --db to remember one (config file: %s)"
+           (Config.config_file_path ())))
+
 (* Main CLI setup *)
 let setup_cli () =
   let db_arg =
@@ -221,7 +242,7 @@ let setup_cli () =
     let search   = Arg.(value & opt (some string) None & info ["search"]   ~docv:"SEARCH"   ~doc:"Search phrase: matched against its stemmed words (a document needs only one to show up); results are ranked by how many stems matched, then by how close together they are in the document") in
     let date     = Arg.(value & opt (some string) None & info ["date"]     ~docv:"DATE"     ~doc:"Date of documents") in
     let mime     = Arg.(value & opt (some string) None & info ["mime"]     ~docv:"MIME"     ~doc:"Mime type of the documents") in
-    let filename = Arg.(value & opt (some string) None & info ["filename"] ~docv:"FILENAME" ~doc:"Filename of the document") in
+    let filename = Arg.(value & opt (some string) None & info ["filename"] ~docv:"FILENAME" ~doc:"Documents whose filename contains this substring") in
     let tags     = Arg.(value & opt (some string) None & info ["tags"]     ~docv:"TAGS"     ~doc:"Tags of the filename") in
     let key_filename = Arg.(value & opt (some string) None & info ["key"]  ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
 
@@ -229,10 +250,7 @@ let setup_cli () =
         let needs_key = tags <> None || search <> None in
         if needs_key <> (key_filename <> None) then
           failwith "tags/search need key parameter";
-        let db = match db_opt with
-          | Some db -> db
-          | None -> failwith "Database file path is required"
-        in
+        let db = resolve_db_path db_opt in
         let master_key = Option.map read_crypt_key key_filename in
         let cmd = {
           search; date; mime; filename;
@@ -251,10 +269,7 @@ let setup_cli () =
     let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
 
     let term = Term.(const (fun db_opt key_filename ->
-        let db = match db_opt with
-          | Some db -> db
-          | None -> failwith "Database file path is required"
-        in
+        let db = resolve_db_path db_opt in
         let master_key = read_crypt_key key_filename in
         let db_conn = get_connection db in
         run_tags_command db_conn master_key;
@@ -271,10 +286,7 @@ let setup_cli () =
     let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
 
     let term = Term.(const (fun id limit threshold db_opt key_filename ->
-        let db = match db_opt with
-          | Some db -> db
-          | None -> failwith "Database file path is required"
-        in
+        let db = resolve_db_path db_opt in
         let master_key = read_crypt_key key_filename in
         let db_conn = get_connection db in
         run_suggest_tags_command db_conn id master_key limit threshold;
@@ -293,10 +305,7 @@ let setup_cli () =
     let no_index  = Arg.(value & flag & info ["no-index"] ~doc:"Do not build the inverted index for this file") in
 
     let term = Term.(const (fun tags filenames key_filename no_index db_opt ->
-        let db = match db_opt with
-          | Some db -> db
-          | None -> failwith "Database file path is required"
-        in
+        let db = resolve_db_path db_opt in
         let master_key = read_crypt_key key_filename in
         let cmd = { tags; filenames; key = master_key; no_index } in
         let db_conn = get_connection db in
@@ -320,10 +329,7 @@ let setup_cli () =
     let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
 
     let term = Term.(const (fun id tags date title output consult add_page reindex db_opt key_filename ->
-        let db = match db_opt with
-          | Some db -> db
-          | None -> failwith "Database file path is required"
-        in
+        let db = resolve_db_path db_opt in
         let master_key = read_crypt_key key_filename in
         let cmd = { id; tags; date; title; output; consult; add_page; reindex; key = master_key } in
         let db_conn = get_connection db in
@@ -336,10 +342,7 @@ let setup_cli () =
 
   let createdb_cmd =
     let term = Term.(const (fun db_opt ->
-        let db = match db_opt with
-          | Some db -> db
-          | None -> failwith "Database file path is required"
-        in
+        let db = resolve_db_path db_opt in
         let db_conn = get_connection db in
         Common.create_database_schema db_conn;
         0
@@ -352,10 +355,7 @@ let setup_cli () =
     let id = Arg.(required & pos 0 (some int) None & info [] ~docv:"ID") in
 
     let term = Term.(const (fun id db_opt ->
-        let db = match db_opt with
-          | Some db -> db
-          | None -> failwith "Database file path is required"
-        in
+        let db = resolve_db_path db_opt in
         let db_conn = get_connection db in
         run_delete_command db_conn id;
         0
@@ -374,10 +374,7 @@ let setup_cli () =
                                ~doc:"The filename containing the key to read from") in
 
     let term = Term.(const (fun target sources db_opt key_filename ->
-        let db = match db_opt with
-          | Some db -> db
-          | None -> failwith "Database file path is required"
-        in
+        let db = resolve_db_path db_opt in
         let master_key = read_crypt_key key_filename in
         let db_conn = get_connection db in
         run_merge_command db_conn target sources master_key;
@@ -460,10 +457,7 @@ let setup_cli () =
                                           (or to read it from, if it already exists)") in
 
     let term = Term.(const (fun old_key_filename new_key_filename db_opt ->
-        let db = match db_opt with
-          | Some db -> db
-          | None -> failwith "Database file path is required"
-        in
+        let db = resolve_db_path db_opt in
         let old_key = read_crypt_key old_key_filename in
         let new_key_exists =
           try let _ = Unix.stat new_key_filename in true

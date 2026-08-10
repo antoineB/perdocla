@@ -1,7 +1,21 @@
+(library
+ (name perdoc_lib)
+ (wrapped false)
+ (libraries sqlite3 cmdliner yojson mirage-crypto mirage-crypto-rng hex str unix digestif)
+ (foreign_stubs (language c) (names libstemmer_stubs))
+ (c_library_flags (-lstemmer))
+ (modules cli common config crypt extract_text inverted_index urandom stop_words_fr stop_words_en))
+
 (executable
  (name main)
  (public_name perdoc)
- (libraries sqlite3 cmdliner yojson mirage-crypto mirage-crypto-rng hex str unix digestif)
- (foreign_stubs (language c) (names libstemmer_stubs))
- (link_flags (:standard -cclib -lstemmer))
- (modules main cli common crypt extract_text inverted_index urandom stop_words_fr stop_words_en))
+ (libraries perdoc_lib sqlite3 cmdliner yojson mirage-crypto mirage-crypto-rng hex str unix digestif)
+ (modules main))
+
+(executable
+ (name gui)
+ (libraries
+  perdoc_lib
+  sqlite3 cmdliner yojson mirage-crypto mirage-crypto-rng hex str unix digestif
+  ocgtk.gtk ocgtk.gio ocgtk.pango)
+ (modules gui))
