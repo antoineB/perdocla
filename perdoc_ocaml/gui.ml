@@ -7,10 +7,6 @@ let describe_exn = function
   | Sqlite3.Error msg -> "SQLite error: " ^ msg
   | exn -> Printexc.to_string exn
 
-let split_tags = function
-  | "" -> []
-  | s -> List.map String.trim (String.split_on_char ',' s)
-
 (* --- small widget helpers --- *)
 
 let make_entry ?placeholder () =
@@ -102,6 +98,10 @@ let split_file_list text =
 let make_browsable_file_entry ~(parent : Window.window_t) ?placeholder () =
   let entry = make_entry ?placeholder () in
   let click = Gesture_click.new_ () in
+  (* Capture phase: Entry has its own internal click gesture (for cursor
+     placement/selection) that otherwise claims the press first and starves
+     this one, added in the default bubble phase, of its callback. *)
+  click#set_propagation_phase `CAPTURE;
   ignore
     (click#on_pressed
        ~callback:(fun ~n_press:_ ~x:_ ~y:_ ->
@@ -123,18 +123,62 @@ let make_browsable_file_entry ~(parent : Window.window_t) ?placeholder () =
   entry#add_controller (click :> Event_controller.event_controller_t);
   entry
 
+(* A checkbox per existing tag, followed by one or more text fields (each
+   for one brand-new tag not yet in the database) and a "+" button that
+   appends another such field. Every new field is inserted right after the
+   previous one, so the "+" button - appended once, last - always stays at
+   the end of the row. *)
+let make_tags_row ?(preselected = []) db master_key =
+  let tags_box = Box.new_ `HORIZONTAL 8 in
+  let last_widget = ref None in
+  let append_after widget =
+    tags_box#insert_child_after widget !last_widget;
+    last_widget := Some widget
+  in
+  let tag_checks =
+    List.map
+      (fun (tag, _count) ->
+        let cb = Check_button.new_with_label (Some tag) in
+        if List.mem tag preselected then cb#set_active true;
+        append_after (cb :> Widget.widget_t);
+        (tag, cb))
+      (try Common.list_tags db master_key with _ -> [])
+  in
+  let new_tag_entries = ref [] in
+  let add_new_tag_field () =
+    let entry = make_entry ~placeholder:"new tag" () in
+    new_tag_entries := !new_tag_entries @ [ entry ];
+    append_after (entry :> Widget.widget_t)
+  in
+  add_new_tag_field ();
+  let plus_btn = Button.new_with_label "+" in
+  ignore (plus_btn#on_clicked ~callback:add_new_tag_field ());
+  tags_box#append (plus_btn :> Widget.widget_t);
+  let selected_tags () =
+    let from_checks =
+      List.filter_map (fun (tag, cb) -> if cb#get_active () then Some tag else None) tag_checks
+    in
+    let from_entries =
+      List.filter_map
+        (fun entry -> match String.trim (entry#get_text ()) with "" -> None | tag -> Some tag)
+        !new_tag_entries
+    in
+    from_checks @ from_entries
+  in
+  (tags_box, selected_tags)
+
 let build_add_tab ~parent db master_key =
   let vbox = make_tab_container () in
   let grid = make_grid () in
   let file_entry = make_browsable_file_entry ~parent ~placeholder:"/path/to/file-or-directory" () in
-  let tags_entry = make_entry ~placeholder:"tag1, tag2" () in
+  let tags_box, selected_tags = make_tags_row db master_key in
   let no_index = Check_button.new_with_label (Some "Do not build search index") in
   let single_document =
     Check_button.new_with_label
-      (Some "Document unique (plusieurs fichiers = pages d'un même document)")
+      (Some "Single document (several files = pages of the same document)")
   in
   add_row grid 0 "File / directory:" (file_entry :> Widget.widget_t);
-  add_row grid 1 "Tags:" (tags_entry :> Widget.widget_t);
+  add_row grid 1 "Tags:" (tags_box :> Widget.widget_t);
   vbox#append (grid :> Widget.widget_t);
   vbox#append (no_index :> Widget.widget_t);
   vbox#append (single_document :> Widget.widget_t);
@@ -146,7 +190,7 @@ let build_add_tab ~parent db master_key =
        ~callback:(fun () ->
          let text =
            try
-             let tags = split_tags (tags_entry#get_text ()) in
+             let tags = selected_tags () in
              let no_index = no_index#get_active () in
              match split_file_list (file_entry#get_text ()) with
              | [] -> "Error: no file selected"
@@ -179,128 +223,322 @@ let build_add_tab ~parent db master_key =
   vbox#append (scroll :> Widget.widget_t);
   vbox
 
-let build_list_tab db master_key =
+(* Dialog opened by a page's "Save" button: lets the destination path (its
+   text field pre-filled with a sensible default) be reviewed or edited
+   before writing that page's decrypted content to disk. *)
+let open_save_page_dialog ~(parent : Window.window_t) db master_key page ~default_name =
+  let dialog = Dialog.new_ () in
+  dialog#set_title (Some "Save page");
+  dialog#set_transient_for (Some parent);
+  dialog#set_modal true;
+
+  let content = dialog#get_content_area () in
+  content#set_margin_top 12;
+  content#set_margin_bottom 12;
+  content#set_margin_start 12;
+  content#set_margin_end 12;
+  content#set_spacing 8;
+
+  let label = Label.new_ (Some "Save to:") in
+  label#set_xalign 0.0;
+  let path_entry = make_entry ~placeholder:"/path/to/file" () in
+  path_entry#set_text default_name;
+  content#append (label :> Widget.widget_t);
+  content#append (path_entry :> Widget.widget_t);
+
+  let status_label = Label.new_ (Some "") in
+  status_label#set_xalign 0.0;
+  content#append (status_label :> Widget.widget_t);
+
+  let btn_row = Box.new_ `HORIZONTAL 8 in
+  let save_btn = Button.new_with_label "Save" in
+  let cancel_btn = Button.new_with_label "Cancel" in
+  btn_row#append (save_btn :> Widget.widget_t);
+  btn_row#append (cancel_btn :> Widget.widget_t);
+  content#append (btn_row :> Widget.widget_t);
+
+  ignore
+    (save_btn#on_clicked
+       ~callback:(fun () ->
+         match Common.decrypt_page db page master_key with
+         | Error msg -> status_label#set_text ("Error: " ^ msg)
+         | Ok content_str -> (
+             try
+               let oc = open_out_bin (String.trim (path_entry#get_text ())) in
+               output_string oc content_str;
+               close_out oc;
+               dialog#destroy ()
+             with exn -> status_label#set_text ("Error: " ^ describe_exn exn)))
+       ());
+
+  ignore (cancel_btn#on_clicked ~callback:(fun () -> dialog#destroy ()) ());
+
+  dialog#present ()
+
+(* Dialog opened by clicking a row in the List / Search tab's results: shows
+   the document's pages, lets its tags/date/title be edited or its content
+   opened with the default program or saved to disk, and can delete the
+   document outright. [on_changed] is called after any edit or deletion so
+   the caller can refresh its own state (the search results and the
+   tag-filter checkboxes). *)
+let open_document_dialog ~(parent : Window.window_t) db master_key document_id ~on_changed =
+  match Common.get_document db document_id with
+  | None -> ()
+  | Some doc ->
+      let dialog = Dialog.new_ () in
+      dialog#set_title (Some (Printf.sprintf "Document %d" document_id));
+      dialog#set_transient_for (Some parent);
+      dialog#set_modal true;
+
+      let content = dialog#get_content_area () in
+      content#set_margin_top 12;
+      content#set_margin_bottom 12;
+      content#set_margin_start 12;
+      content#set_margin_end 12;
+      content#set_spacing 8;
+
+      let name = match doc.Common.title with Some t -> t | None -> doc.Common.filename in
+      let header = Label.new_ (Some (Printf.sprintf "%s (%s)" name doc.Common.created_at)) in
+      header#set_xalign 0.0;
+      content#append (header :> Widget.widget_t);
+
+      let grid = make_grid () in
+      let date_entry = make_entry ~placeholder:"YYYY-MM-DD" () in
+      let title_entry = make_entry ~placeholder:"title" () in
+      (match Common.document_date db document_id with Some d -> date_entry#set_text d | None -> ());
+      (match doc.Common.title with Some t -> title_entry#set_text t | None -> ());
+      add_row grid 0 "Date:" (date_entry :> Widget.widget_t);
+      add_row grid 1 "Title:" (title_entry :> Widget.widget_t);
+      content#append (grid :> Widget.widget_t);
+
+      let tags_label = Label.new_ (Some "Tags:") in
+      tags_label#set_xalign 0.0;
+      let existing_tags = try Common.document_tags db document_id master_key with _ -> [] in
+      let tags_box, selected_tags = make_tags_row ~preselected:existing_tags db master_key in
+      content#append (tags_label :> Widget.widget_t);
+      content#append (tags_box :> Widget.widget_t);
+
+      let status_label = Label.new_ (Some "") in
+      status_label#set_xalign 0.0;
+
+      let pages = Common.get_pages db document_id in
+      let pages_label = Label.new_ (Some (Printf.sprintf "Pages (%d):" (List.length pages))) in
+      pages_label#set_xalign 0.0;
+      content#append (pages_label :> Widget.widget_t);
+      List.iter
+        (fun page ->
+          let row = Box.new_ `HORIZONTAL 8 in
+          let lbl =
+            Label.new_
+              (Some
+                 (Printf.sprintf "  #%d — order %d — %d bytes" page.Common.page_id page.Common.page_order
+                    page.Common.content_length))
+          in
+          lbl#set_xalign 0.0;
+          let view_btn = Button.new_with_label "View" in
+          ignore
+            (view_btn#on_clicked
+               ~callback:(fun () ->
+                 match Common.consult_page db doc.Common.mimetype page master_key with
+                 | Ok () -> ()
+                 | Error msg -> status_label#set_text ("Error: " ^ msg))
+               ());
+          let save_page_btn = Button.new_with_label "Save" in
+          ignore
+            (save_page_btn#on_clicked
+               ~callback:(fun () ->
+                 let default_name =
+                   (* Insert "_<page order>" before the extension, if any, rather than
+                      after it - e.g. "report.pdf" + page 2 -> "report_2.pdf". *)
+                   match String.rindex_opt doc.Common.filename '.' with
+                   | Some dot when dot > 0 ->
+                       Printf.sprintf "%s_%d%s"
+                         (String.sub doc.Common.filename 0 dot)
+                         page.Common.page_order
+                         (String.sub doc.Common.filename dot (String.length doc.Common.filename - dot))
+                   | _ -> Printf.sprintf "%s_%d" doc.Common.filename page.Common.page_order
+                 in
+                 open_save_page_dialog ~parent:(dialog :> Window.window_t) db master_key page ~default_name)
+               ());
+          row#append (lbl :> Widget.widget_t);
+          row#append (view_btn :> Widget.widget_t);
+          row#append (save_page_btn :> Widget.widget_t);
+          content#append (row :> Widget.widget_t))
+        pages;
+
+      content#append (status_label :> Widget.widget_t);
+
+      let btn_row = Box.new_ `HORIZONTAL 8 in
+      let save_btn = Button.new_with_label "Save" in
+      let delete_btn = Button.new_with_label "Delete document" in
+      let close_btn = Button.new_with_label "Close" in
+      btn_row#append (save_btn :> Widget.widget_t);
+      btn_row#append (delete_btn :> Widget.widget_t);
+      btn_row#append (close_btn :> Widget.widget_t);
+      content#append (btn_row :> Widget.widget_t);
+
+      ignore
+        (save_btn#on_clicked
+           ~callback:(fun () ->
+             try
+               (match String.trim (date_entry#get_text ()) with
+                | "" -> ()
+                | date_str ->
+                    Common.check_date date_str;
+                    Common.update_date_to_document db document_id date_str);
+               (match String.trim (title_entry#get_text ()) with
+                | "" -> ()
+                | title -> Common.update_title_to_document db document_id title);
+               (match List.filter (fun tag -> not (List.mem tag existing_tags)) (selected_tags ()) with
+                | [] -> ()
+                | new_tags -> List.iter (fun tag -> Common.add_tag_to_document db document_id tag master_key) new_tags);
+               dialog#destroy ();
+               on_changed ()
+             with exn -> status_label#set_text ("Error: " ^ describe_exn exn))
+           ());
+
+      ignore
+        (delete_btn#on_clicked
+           ~callback:(fun () ->
+             let confirm_dialog = Dialog.new_ () in
+             confirm_dialog#set_title (Some "Confirm deletion");
+             confirm_dialog#set_transient_for (Some (dialog :> Window.window_t));
+             confirm_dialog#set_modal true;
+             let confirm_content = confirm_dialog#get_content_area () in
+             confirm_content#set_margin_top 12;
+             confirm_content#set_margin_bottom 12;
+             confirm_content#set_margin_start 12;
+             confirm_content#set_margin_end 12;
+             let confirm_label =
+               Label.new_ (Some (Printf.sprintf "Delete document %d? This cannot be undone." document_id))
+             in
+             confirm_label#set_xalign 0.0;
+             confirm_content#append (confirm_label :> Widget.widget_t);
+             let cancel_response = 0 and delete_response = 1 in
+             ignore (confirm_dialog#add_button "Cancel" cancel_response);
+             ignore (confirm_dialog#add_button "Delete" delete_response);
+             confirm_dialog#set_default_response cancel_response;
+             ignore
+               (confirm_dialog#on_response
+                  ~callback:(fun ~response_id ->
+                    confirm_dialog#destroy ();
+                    if response_id = delete_response then
+                      if Common.delete_document db document_id then begin
+                        dialog#destroy ();
+                        on_changed ()
+                      end
+                      else status_label#set_text "Error: document not found.")
+                  ());
+             confirm_dialog#present ())
+           ());
+
+      ignore (close_btn#on_clicked ~callback:(fun () -> dialog#destroy ()) ());
+
+      dialog#present ()
+
+let build_list_tab ~(parent : Window.window_t) db master_key =
   let vbox = make_tab_container () in
   let grid = make_grid () in
   let search_entry = make_entry ~placeholder:"free text search" () in
   let date_entry = make_entry ~placeholder:"YYYY, YYYY-MM or YYYY-MM-DD" () in
   let mime_entry = make_entry ~placeholder:"e.g. application/pdf" () in
   let filename_entry = make_entry ~placeholder:"filename contains…" () in
-  let tags_entry = make_entry ~placeholder:"tag1, tag2" () in
   add_row grid 0 "Search text:" (search_entry :> Widget.widget_t);
   add_row grid 1 "Date:" (date_entry :> Widget.widget_t);
   add_row grid 2 "Mime type:" (mime_entry :> Widget.widget_t);
   add_row grid 3 "Filename:" (filename_entry :> Widget.widget_t);
-  add_row grid 4 "Tags:" (tags_entry :> Widget.widget_t);
+
+  (* One checkbox per tag that exists in the database, all on the same
+     line, rather than a free-text field: a filter can only ever match
+     tags that already exist. [refresh_tags] rebuilds this row from the
+     database; the caller re-runs it every time this tab is switched to,
+     so tags added elsewhere (e.g. the Add tab) show up without restarting
+     the app. *)
+  let tags_box = Box.new_ `HORIZONTAL 8 in
+  let tag_checks = ref [] in
+  let refresh_tags () =
+    let rec remove_all_children () =
+      match tags_box#get_first_child () with
+      | Some child ->
+          tags_box#remove child;
+          remove_all_children ()
+      | None -> ()
+    in
+    remove_all_children ();
+    tag_checks :=
+      List.map
+        (fun (tag, _count) ->
+          let cb = Check_button.new_with_label (Some tag) in
+          tags_box#append (cb :> Widget.widget_t);
+          (tag, cb))
+        (try Common.list_tags db master_key with _ -> [])
+  in
+  refresh_tags ();
+  add_row grid 4 "Tags:" (tags_box :> Widget.widget_t);
   vbox#append (grid :> Widget.widget_t);
 
   let none_if_empty s = if s = "" then None else Some s in
 
-  let output, scroll = make_output_view () in
+  let status_label = Label.new_ (Some "") in
+  status_label#set_xalign 0.0;
+
+  (* Search results as clickable rows rather than plain text: activating
+     one (single click - GtkListBox's default) opens the document dialog.
+     [results_ids] tracks, in the same order as the rows, which document
+     each one is - a row's position (GList_box_row.get_index) is the only
+     thing the row-activated signal hands back. *)
+  let list_box = List_box.new_ () in
+  let results_ids = ref [||] in
+  let scroll = Scrolled_window.new_ () in
+  scroll#set_child (Some (list_box :> Widget.widget_t));
+  scroll#set_vexpand true;
+
+  let run_search () =
+    try
+      let tags = List.filter_map (fun (tag, cb) -> if cb#get_active () then Some tag else None) !tag_checks in
+      let documents =
+        Common.search_documents db
+          (none_if_empty (search_entry#get_text ()))
+          (none_if_empty (date_entry#get_text ()))
+          (none_if_empty (mime_entry#get_text ()))
+          (none_if_empty (filename_entry#get_text ()))
+          tags (Some master_key)
+      in
+      list_box#remove_all ();
+      results_ids := Array.of_list (List.map (fun doc -> doc.Common.id) documents);
+      (match documents with
+       | [] -> status_label#set_text "No document found."
+       | docs -> status_label#set_text (Printf.sprintf "%d document(s)." (List.length docs)));
+      List.iter
+        (fun doc ->
+          let name = match doc.Common.title with Some t -> t | None -> doc.Common.filename in
+          let lbl = Label.new_ (Some (Printf.sprintf "%d: %s (%s)" doc.Common.id name doc.Common.created_at)) in
+          lbl#set_xalign 0.0;
+          list_box#append (lbl :> Widget.widget_t))
+        documents
+    with exn ->
+      list_box#remove_all ();
+      results_ids := [||];
+      status_label#set_text ("Error: " ^ describe_exn exn)
+  in
+
+  ignore
+    (list_box#on_row_activated
+       ~callback:(fun ~row ->
+         let index = row#get_index () in
+         if index >= 0 && index < Array.length !results_ids then
+           open_document_dialog ~parent db master_key (!results_ids).(index) ~on_changed:(fun () ->
+               run_search ();
+               refresh_tags ()))
+       ());
+
   let btn = Button.new_with_label "Search" in
-  ignore
-    (btn#on_clicked
-       ~callback:(fun () ->
-         let text =
-           try
-             let tags = split_tags (tags_entry#get_text ()) in
-             let documents =
-               Common.search_documents db
-                 (none_if_empty (search_entry#get_text ()))
-                 (none_if_empty (date_entry#get_text ()))
-                 (none_if_empty (mime_entry#get_text ()))
-                 (none_if_empty (filename_entry#get_text ()))
-                 tags (Some master_key)
-             in
-             match documents with
-             | [] -> "No document found."
-             | docs ->
-                 String.concat "\n"
-                   (List.map
-                      (fun doc ->
-                        let name = match doc.Common.title with Some t -> t | None -> doc.Common.filename in
-                        Printf.sprintf "%d: %s (%s)" doc.Common.id name doc.Common.created_at)
-                      docs)
-           with exn -> "Error: " ^ describe_exn exn
-         in
-         set_output output text)
-       ());
-  vbox#append (btn :> Widget.widget_t);
-  vbox#append (scroll :> Widget.widget_t);
-  vbox
+  ignore (btn#on_clicked ~callback:run_search ());
 
-let build_get_tab db master_key =
-  let vbox = make_tab_container () in
-  let grid = make_grid () in
-  let id_entry = make_entry ~placeholder:"document id" () in
-  let tags_entry = make_entry ~placeholder:"tag1, tag2 (to add)" () in
-  let date_entry = make_entry ~placeholder:"YYYY-MM-DD (to set)" () in
-  let title_entry = make_entry ~placeholder:"new title (to set)" () in
-  let output_entry = make_entry ~placeholder:"/path/to/save-decrypted-file (optional)" () in
-  let consult = Check_button.new_with_label (Some "Open with default program") in
-  add_row grid 0 "Document id:" (id_entry :> Widget.widget_t);
-  add_row grid 1 "Tags to add:" (tags_entry :> Widget.widget_t);
-  add_row grid 2 "Date to set:" (date_entry :> Widget.widget_t);
-  add_row grid 3 "Title to set:" (title_entry :> Widget.widget_t);
-  add_row grid 4 "Save content to:" (output_entry :> Widget.widget_t);
-  vbox#append (grid :> Widget.widget_t);
-  vbox#append (consult :> Widget.widget_t);
-
-  let output, scroll = make_output_view () in
-  let btn = Button.new_with_label "Get" in
-  ignore
-    (btn#on_clicked
-       ~callback:(fun () ->
-         let text =
-           try
-             let id =
-               match int_of_string_opt (String.trim (id_entry#get_text ())) with
-               | Some id -> id
-               | None -> failwith "Document id must be an integer"
-             in
-             match Common.get_document db id with
-             | None -> "No document with this id"
-             | Some doc ->
-                 let name = match doc.Common.title with Some t -> t | None -> doc.Common.filename in
-                 let lines = ref [ Printf.sprintf "%d: %s (%s)" doc.Common.id name doc.Common.created_at ] in
-                 (match split_tags (tags_entry#get_text ()) with
-                  | [] -> ()
-                  | tags ->
-                      List.iter (fun tag -> Common.add_tag_to_document db doc.id tag master_key) tags;
-                      lines := !lines @ [ "Tags added." ]);
-                 (match String.trim (date_entry#get_text ()) with
-                  | "" -> ()
-                  | date_str ->
-                      Common.check_date date_str;
-                      Common.update_date_to_document db doc.Common.id date_str;
-                      lines := !lines @ [ "Date updated." ]);
-                 (match String.trim (title_entry#get_text ()) with
-                  | "" -> ()
-                  | title ->
-                      Common.update_title_to_document db doc.Common.id title;
-                      lines := !lines @ [ "Title updated." ]);
-                 (match String.trim (output_entry#get_text ()) with
-                  | "" -> ()
-                  | output_file -> (
-                      match Common.decrypt_first_page db doc.Common.id master_key with
-                      | Ok content ->
-                          let oc = open_out_bin output_file in
-                          output_string oc content;
-                          close_out oc;
-                          lines := !lines @ [ "Content written to " ^ output_file ]
-                      | Error msg -> lines := !lines @ [ "Error decrypting file: " ^ msg ]));
-                 if consult#get_active () then
-                   (match Common.consult_document db doc master_key with
-                    | Ok () -> lines := !lines @ [ "Opened with default program." ]
-                    | Error msg -> lines := !lines @ [ "Error: " ^ msg ]);
-                 String.concat "\n" !lines
-           with exn -> "Error: " ^ describe_exn exn
-         in
-         set_output output text)
-       ());
   vbox#append (btn :> Widget.widget_t);
+  vbox#append (status_label :> Widget.widget_t);
   vbox#append (scroll :> Widget.widget_t);
-  vbox
+  (vbox, refresh_tags)
 
 let build_encrypt_tab () =
   let vbox = make_tab_container () in
@@ -378,6 +616,80 @@ let build_decrypt_tab () =
          set_output output text)
        ());
   vbox#append (btn :> Widget.widget_t);
+  vbox#append (scroll :> Widget.widget_t);
+  vbox
+
+(* Lets the [consult_executable] table (mime type -> program used to open a
+   document/page, see [Common.consult_binary]) be listed, added to, edited
+   and removed from. Unlike tags, mime types and executables are stored in
+   the clear, so no master key is needed here. *)
+let build_consult_tab db =
+  let vbox = make_tab_container () in
+  let grid = make_grid () in
+  let mime_entry = make_entry ~placeholder:"e.g. application/pdf" () in
+  let executable_entry = make_entry ~placeholder:"e.g. /usr/bin/evince (empty = remove, use OS default)" () in
+  add_row grid 0 "Mime type:" (mime_entry :> Widget.widget_t);
+  add_row grid 1 "Executable:" (executable_entry :> Widget.widget_t);
+  vbox#append (grid :> Widget.widget_t);
+
+  let status_label = Label.new_ (Some "") in
+  status_label#set_xalign 0.0;
+
+  let list_box = List_box.new_ () in
+  let scroll = Scrolled_window.new_ () in
+  scroll#set_child (Some (list_box :> Widget.widget_t));
+  scroll#set_vexpand true;
+
+  let rec refresh () =
+    list_box#remove_all ();
+    List.iter
+      (fun (mime_type, executable) ->
+        let row = Box.new_ `HORIZONTAL 8 in
+        let lbl = Label.new_ (Some (Printf.sprintf "%s → %s" mime_type executable)) in
+        lbl#set_xalign 0.0;
+        lbl#set_hexpand true;
+        let edit_btn = Button.new_with_label "Edit" in
+        ignore
+          (edit_btn#on_clicked
+             ~callback:(fun () ->
+               mime_entry#set_text mime_type;
+               executable_entry#set_text executable)
+             ());
+        let delete_btn = Button.new_with_label "Delete" in
+        ignore
+          (delete_btn#on_clicked
+             ~callback:(fun () ->
+               ignore (Common.delete_consult_executable db mime_type);
+               status_label#set_text (Printf.sprintf "Removed %s." mime_type);
+               refresh ())
+             ());
+        row#append (lbl :> Widget.widget_t);
+        row#append (edit_btn :> Widget.widget_t);
+        row#append (delete_btn :> Widget.widget_t);
+        list_box#append (row :> Widget.widget_t))
+      (Common.list_consult_executables db)
+  in
+  refresh ();
+
+  let save_btn = Button.new_with_label "Save" in
+  ignore
+    (save_btn#on_clicked
+       ~callback:(fun () ->
+         let mime_type = String.trim (mime_entry#get_text ()) in
+         let executable = String.trim (executable_entry#get_text ()) in
+         if mime_type = "" then status_label#set_text "Error: mime type is required"
+         else begin
+           if executable = "" then ignore (Common.delete_consult_executable db mime_type)
+           else Common.set_consult_executable db mime_type executable;
+           mime_entry#set_text "";
+           executable_entry#set_text "";
+           status_label#set_text "Saved.";
+           refresh ()
+         end)
+       ());
+
+  vbox#append (save_btn :> Widget.widget_t);
+  vbox#append (status_label :> Widget.widget_t);
   vbox#append (scroll :> Widget.widget_t);
   vbox
 
@@ -537,15 +849,25 @@ let rec build_window (window : Window.window_t) db_path db master_key =
   let notebook = Notebook.new_ () in
   let add_tab title (tab : Widget.widget_t) =
     let tab_label = Label.new_ (Some title) in
-    ignore (notebook#append_page tab (Some (tab_label :> Widget.widget_t)))
+    notebook#append_page tab (Some (tab_label :> Widget.widget_t))
   in
-  add_tab "Create DB" (build_createdb_tab db :> Widget.widget_t);
-  add_tab "Add" (build_add_tab ~parent:window db master_key :> Widget.widget_t);
-  add_tab "List / Search" (build_list_tab db master_key :> Widget.widget_t);
-  add_tab "Get" (build_get_tab db master_key :> Widget.widget_t);
-  add_tab "Encrypt" (build_encrypt_tab () :> Widget.widget_t);
-  add_tab "Decrypt" (build_decrypt_tab () :> Widget.widget_t);
+  ignore (add_tab "Create DB" (build_createdb_tab db :> Widget.widget_t));
+  ignore (add_tab "Add" (build_add_tab ~parent:window db master_key :> Widget.widget_t));
+  let list_vbox, refresh_list_tags = build_list_tab ~parent:window db master_key in
+  let list_page_num = add_tab "List / Search" (list_vbox :> Widget.widget_t) in
+  ignore (add_tab "Encrypt" (build_encrypt_tab () :> Widget.widget_t));
+  ignore (add_tab "Decrypt" (build_decrypt_tab () :> Widget.widget_t));
+  ignore (add_tab "Consult programs" (build_consult_tab db :> Widget.widget_t));
   notebook#set_vexpand true;
+
+  (* The tag checkboxes on the List / Search tab are rebuilt from the
+     database every time that tab is switched to, so tags added elsewhere
+     since the window was opened (e.g. via the Add tab) show up without
+     restarting the app. *)
+  ignore
+    (notebook#on_switch_page
+       ~callback:(fun ~page:_ ~page_num -> if page_num = list_page_num then refresh_list_tags ())
+       ());
 
   outer#append (bar :> Widget.widget_t);
   outer#append (notebook :> Widget.widget_t);

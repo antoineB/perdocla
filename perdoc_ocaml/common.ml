@@ -439,6 +439,28 @@ let list_tags db master_key =
     ) rows
   |> List.sort (fun (a, _) (b, _) -> String.compare a b)
 
+(* The (decrypted) names of every tag currently attached to [document_id]. *)
+let document_tags db document_id master_key =
+  let tag_key = get_or_create_tag_key db master_key in
+  let cipher = Mirage_crypto.AES.GCM.of_secret tag_key in
+  let rows = db_exec_query db
+    "SELECT tag.name FROM tag \
+     JOIN tag_document ON tag_document.tag_id = tag.id \
+     WHERE tag_document.document_id = ?"
+    [| Data.INT (Int64.of_int document_id) |]
+  in
+  List.filter_map (fun row ->
+      match row.(0) |> Data.to_string with
+      | None -> None
+      | Some encrypted_tag_with_nonce -> decrypt_tag_name cipher encrypted_tag_with_nonce
+    ) rows
+
+let document_date db document_id =
+  match db_exec_query db "SELECT user_date FROM document WHERE id = ?"
+          [| Data.INT (Int64.of_int document_id) |] with
+  | row :: _ -> row.(0) |> Data.to_string
+  | [] -> None
+
 (* --- TF-IDF tag suggestion ---
    Each tag's documents are pooled into one pseudo-document, giving a
    TF-IDF vector per tag; a candidate document gets its own TF-IDF vector
@@ -1109,10 +1131,33 @@ let cleanup_temp_file_when_closed temp_file =
     Unix._exit 0
   | _ -> ()
 
-let consult_document db doc master_key =
+(* The per-mime-type executable overrides used by [consult_binary]/
+   [consult_document]/[consult_page] - mime types with no row here fall back
+   to the OS default (xdg-open/open/start). *)
+let list_consult_executables db =
+  db_exec_query db "SELECT mime_type, executable FROM consult_executable ORDER BY mime_type" [||]
+  |> List.filter_map (fun row ->
+      match row.(0) |> Data.to_string, row.(1) |> Data.to_string with
+      | Some mime_type, Some executable -> Some (mime_type, executable)
+      | _ -> None)
+
+let set_consult_executable db mime_type executable =
+  ignore (db_exec_update db
+    "INSERT INTO consult_executable(mime_type, executable) VALUES(?, ?)
+     ON CONFLICT(mime_type) DO UPDATE SET executable = excluded.executable"
+    [| Data.TEXT mime_type; Data.TEXT executable |])
+
+let delete_consult_executable db mime_type : bool =
+  db_exec_update db "DELETE FROM consult_executable WHERE mime_type = ?" [| Data.TEXT mime_type |] > 0
+
+(* Opens already-decrypted [binary] with whatever program is configured (or
+   the OS default) for [mimetype], via a temp file cleaned up once the
+   viewer is done with it (or, failing that, on a half-hour deadline - see
+   [cleanup_temp_file_when_closed]). *)
+let consult_binary db mimetype binary =
   let results = db_exec_query db
     "SELECT executable FROM consult_executable WHERE mime_type = ?"
-    [| Data.TEXT doc.mimetype |]
+    [| Data.TEXT mimetype |]
   in
   let executable = match results with
     | [] -> None
@@ -1144,18 +1189,30 @@ let consult_document db doc master_key =
           ("xdg-open", [], false)
   in
   let temp_file = Filename.temp_file "perdoc" "tmp" in
+  let oc = open_out_bin temp_file in
+  output_string oc binary;
+  close_out oc;
+  let full_args = Array.of_list (command :: args @ [temp_file]) in
+  let pid = Unix.open_process_args full_args.(0) full_args in
+  let _ = Unix.close_process pid in
+  if blocks then
+    (try Unix.unlink temp_file with Unix.Unix_error _ -> ())
+  else
+    cleanup_temp_file_when_closed temp_file
+
+let consult_document db doc master_key =
   match decrypt_first_page db doc.id master_key with
   | Ok binary ->
-      let oc = open_out_bin temp_file in
-      output_string oc binary;
-      close_out oc;
-      let full_args = Array.of_list (command :: args @ [temp_file]) in
-      let pid = Unix.open_process_args full_args.(0) full_args in
-      let _ = Unix.close_process pid in
-      if blocks then
-        (try Unix.unlink temp_file with Unix.Unix_error _ -> ())
-      else
-        cleanup_temp_file_when_closed temp_file;
+      consult_binary db doc.mimetype binary;
+      Ok ()
+  | Error e -> Error e
+
+(* Same as [consult_document], but for one specific page rather than always
+   the document's first one. *)
+let consult_page db mimetype page master_key =
+  match decrypt_page db page master_key with
+  | Ok binary ->
+      consult_binary db mimetype binary;
       Ok ()
   | Error e -> Error e
 
