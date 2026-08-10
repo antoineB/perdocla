@@ -82,6 +82,95 @@ let get_or_create_index_salt db master_key =
 let get_or_create_page_wrap_key db master_key =
   get_or_create_master_wrapped_key db ~setting_name:"page_wrap_key" master_key
 
+(* Tries to find a date mentioned in [text] (typically the OCR output of a
+   freshly added document) and returns it as "YYYY-MM-DD". Looks for an ISO
+   date, a "DD month YYYY" French date, or a "DD/MM/YYYY"-style numeric date,
+   in that order of trust, and returns the earliest match found in the text
+   among whichever formats appear. *)
+let extract_date_from_text text =
+  let days_in_month y m =
+    match m with
+    | 1 | 3 | 5 | 7 | 8 | 10 | 12 -> 31
+    | 4 | 6 | 9 | 11 -> 30
+    | 2 -> if (y mod 4 = 0 && y mod 100 <> 0) || y mod 400 = 0 then 29 else 28
+    | _ -> 0
+  in
+  let is_valid_date y m d =
+    y >= 1900 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= days_in_month y m
+  in
+  (* Scans [text] with [re], validating each successive match with
+     [extract] until one is accepted; returns its start position so
+     candidates from different regexps can be compared by earliest
+     occurrence in the text. On a failed validation, resumes past the
+     whole rejected match (not just its start) so an invalid date like
+     "31 fevrier 2021" isn't re-scanned as the deceptively valid
+     "1 fevrier 2021". *)
+  let find_first_valid re extract =
+    let len = String.length text in
+    let rec loop pos =
+      if pos > len then None
+      else
+        match (try Some (Str.search_forward re text pos) with Not_found -> None) with
+        | None -> None
+        | Some start ->
+          let match_end = Str.match_end () in
+          (match extract () with
+           | Some ymd -> Some (start, ymd)
+           | None -> loop (max (start + 1) match_end))
+    in
+    loop 0
+  in
+  let re_iso = Str.regexp "\\([0-9][0-9][0-9][0-9]\\)-\\([0-9][0-9]\\)-\\([0-9][0-9]\\)" in
+  let iso_match () =
+    let y = int_of_string (Str.matched_group 1 text) in
+    let m = int_of_string (Str.matched_group 2 text) in
+    let d = int_of_string (Str.matched_group 3 text) in
+    if is_valid_date y m d then Some (y, m, d) else None
+  in
+  let months = [
+    "janvier", 1; "fevrier", 2; "février", 2; "mars", 3; "avril", 4; "mai", 5;
+    "juin", 6; "juillet", 7; "aout", 8; "août", 8; "septembre", 9;
+    "octobre", 10; "novembre", 11; "decembre", 12; "décembre", 12;
+  ] in
+  let months_pattern = String.concat "\\|" (List.map fst months) in
+  let re_textual = Str.regexp_case_fold
+    (Printf.sprintf "\\([0-9][0-9]?\\)[ \t]+\\(%s\\)[ \t]+\\([0-9][0-9][0-9][0-9]\\)" months_pattern) in
+  let textual_match () =
+    let d = int_of_string (Str.matched_group 1 text) in
+    let month_name = String.lowercase_ascii (Str.matched_group 2 text) in
+    let y = int_of_string (Str.matched_group 3 text) in
+    match List.assoc_opt month_name months with
+    | Some m when is_valid_date y m d -> Some (y, m, d)
+    | _ -> None
+  in
+  (* The year is required to be 4 digits: a 2-digit year would make this
+     pattern match plenty of dot/dash-separated numbers that aren't dates,
+     e.g. a French phone number written "06.12.99.20.30". *)
+  let re_numeric = Str.regexp "\\([0-9][0-9]?\\)\\([/.-]\\)\\([0-9][0-9]?\\)\\([/.-]\\)\\([0-9][0-9][0-9][0-9]\\)" in
+  let numeric_match () =
+    let d = int_of_string (Str.matched_group 1 text) in
+    let sep1 = Str.matched_group 2 text in
+    let m = int_of_string (Str.matched_group 3 text) in
+    let sep2 = Str.matched_group 4 text in
+    let y = int_of_string (Str.matched_group 5 text) in
+    if sep1 = sep2 && is_valid_date y m d then Some (y, m, d) else None
+  in
+  let candidates =
+    List.filter_map (fun x -> x)
+      [ find_first_valid re_iso iso_match;
+        find_first_valid re_textual textual_match;
+        find_first_valid re_numeric numeric_match ]
+  in
+  match candidates with
+  | [] -> None
+  | first :: rest ->
+    let (_, (y, m, d)) = List.fold_left
+        (fun (best_pos, best_ymd) (pos, ymd) ->
+           if pos < best_pos then (pos, ymd) else (best_pos, best_ymd))
+        first rest
+    in
+    Some (Printf.sprintf "%04d-%02d-%02d" y m d)
+
 let insert_document db filename master_key no_index =
   let ic = open_in_bin filename in
   let content =
@@ -192,7 +281,12 @@ let insert_document db filename master_key no_index =
               "INSERT INTO document_inverted_index(document_id, word, positions)
                VALUES(?, ?, ?)"
               [| Data.INT (Int64.of_int id); Data.BLOB hmac_word; Data.TEXT positions_json |])
-        ) words
+        ) words;
+        (match extract_date_from_text text with
+         | Some date ->
+           ignore (db_exec_update db "UPDATE document SET user_date = ? WHERE id = ?"
+             [| Data.TEXT date; Data.INT (Int64.of_int id) |])
+         | None -> ())
       end;
 
       `New id
