@@ -618,6 +618,18 @@ let text_search_rank db document_id hashed_stems =
   in
   (matched_count, min_distance)
 
+(* A --date filter accepts a year ("2024"), a year and month ("2024-03"), or
+   a full date ("2024-03-15"); each is matched against the corresponding
+   truncation of the stored date. *)
+let date_filter_condition date =
+  let year_re = Str.regexp "^[0-9][0-9][0-9][0-9]$" in
+  let month_re = Str.regexp "^[0-9][0-9][0-9][0-9]-[0-9][0-9]$" in
+  let day_re = Str.regexp "^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$" in
+  if Str.string_match day_re date 0 then ("date(d.user_date) = date(?)", date)
+  else if Str.string_match month_re date 0 then ("strftime('%Y-%m', d.user_date) = ?", date)
+  else if Str.string_match year_re date 0 then ("strftime('%Y', d.user_date) = ?", date)
+  else failwith "Date mauvais format (attendu AAAA, AAAA-MM ou AAAA-MM-JJ)"
+
 let search_documents db search_text date mime filename tags master_key : document list =
   let query = ref "SELECT d.id, d.created_at, d.filename, d.mime_type, d.title FROM document AS d" in
   let params = ref [] in
@@ -670,7 +682,9 @@ let search_documents db search_text date mime filename tags master_key : documen
    | None -> ());
 
   (match date with
-   | Some d -> add_condition "date(d.user_date) = date(?)" (Data.TEXT d)
+   | Some d ->
+     let cond, param = date_filter_condition d in
+     add_condition cond (Data.TEXT param)
    | None -> ());
 
   (* A search phrase matches a document that contains at least one of its
