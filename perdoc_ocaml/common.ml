@@ -803,10 +803,12 @@ let reindex_document db document_id master_key =
         String.sub doc.filename dot (String.length doc.filename - dot)
       with Not_found -> ""
     in
-    List.iter (fun page ->
+    let total_pages = List.length pages in
+    List.iteri (fun i page ->
         match decrypt_page db page master_key with
         | Error _ -> ()
         | Ok content ->
+          Printf.eprintf "Reindexing document %d: page %d/%d\n%!" document_id (i + 1) total_pages;
           let temp_file = Filename.temp_file "perdoc_reindex" ext in
           let oc = open_out_bin temp_file in
           output_string oc content;

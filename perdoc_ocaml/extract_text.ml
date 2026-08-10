@@ -52,13 +52,16 @@ let mutool_convert filename language =
     run_command "mutool" ["convert"; "-F"; "png"; "-o"; out_pattern; filename];
     let entries = Sys.readdir dir in
     Array.sort String.compare entries;
+    let total = Array.length entries in
     let buf = Buffer.create 1024 in
-    Array.iter (fun entry ->
+    Array.iteri (fun i entry ->
+      Printf.eprintf "\r  OCR %s: image %d/%d%!" filename (i + 1) total;
       let path = Filename.concat dir entry in
       let text = tesseract_extract path language in
       Buffer.add_char buf ' ';
       Buffer.add_string buf text
     ) entries;
+    if total > 0 then Printf.eprintf "\n%!";
     (try
       Array.iter (fun entry ->
         Unix.unlink (Filename.concat dir entry)
