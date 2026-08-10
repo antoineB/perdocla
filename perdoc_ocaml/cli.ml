@@ -443,7 +443,42 @@ let setup_cli () =
     Cmd.v (Cmd.info "decrypt" ~doc:"Decrypt database") term
   in
 
-  [list_cmd; add_cmd; get_cmd; tags_cmd; suggest_tags_cmd; delete_cmd; merge_cmd; createdb_cmd; encrypt_cmd; decrypt_cmd]
+  let change_key_cmd =
+    let old_key_filename = Arg.(required & pos 0 (some string) None & info [] ~docv:"OLD_KEY_FILE"
+                                   ~doc:"The filename containing the current master key") in
+    let new_key_filename = Arg.(required & pos 1 (some string) None & info [] ~docv:"NEW_KEY_FILE"
+                                   ~doc:"The filename to write the new master key to \
+                                          (or to read it from, if it already exists)") in
+
+    let term = Term.(const (fun old_key_filename new_key_filename db_opt ->
+        let db = match db_opt with
+          | Some db -> db
+          | None -> failwith "Database file path is required"
+        in
+        let old_key = read_crypt_key old_key_filename in
+        let new_key_exists =
+          try let _ = Unix.stat new_key_filename in true
+          with Unix.Unix_error _ -> false
+        in
+        let new_key =
+          if new_key_exists then read_crypt_key new_key_filename
+          else begin
+            let _ = Crypt.use_dev_urandom () in
+            Crypt.generate_key new_key_filename
+          end
+        in
+        let db_conn = get_connection db in
+        match Common.change_master_key db_conn old_key new_key with
+        | Ok () ->
+          Printf.printf "Master key changed; new key written to %s\n" new_key_filename;
+          0
+        | Error msg -> Printf.eprintf "Error: %s\n" msg; 1
+      ) $ old_key_filename $ new_key_filename $ db_arg)
+    in
+    Cmd.v (Cmd.info "change-key" ~doc:"Change the master key, re-encrypting the settings it protects with a new one") term
+  in
+
+  [list_cmd; add_cmd; get_cmd; tags_cmd; suggest_tags_cmd; delete_cmd; merge_cmd; createdb_cmd; encrypt_cmd; decrypt_cmd; change_key_cmd]
 
 (* Main execution *)
 let exec () =

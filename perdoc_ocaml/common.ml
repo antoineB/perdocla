@@ -43,29 +43,44 @@ let db_exec_update (db : db) query params =
   changes
 
 (* Database operations *)
-let get_or_create_index_salt db master_key =
-  let result = db_exec_query db "SELECT value FROM setting WHERE name = 'index_salt'" [||] in
+
+(* A 32-byte secret generated once and stored, wrapped under the master key,
+   in [setting(name = setting_name)]. Indirecting through one of these
+   (rather than wrapping many things with the master key directly) means a
+   master-key change only has to re-wrap this single row: see [index_salt],
+   [tag_key], [page_wrap_key] and [change_master_key]. *)
+let get_or_create_master_wrapped_key db ~setting_name master_key =
+  let result = db_exec_query db "SELECT value FROM setting WHERE name = ?" [| Data.TEXT setting_name |] in
   match result with
   | [] ->
       let _ = Crypt.use_dev_urandom () in
-      let salt = Mirage_crypto_rng.generate 32 in
+      let key = Mirage_crypto_rng.generate 32 in
       let cipher = Mirage_crypto.AES.GCM.of_secret master_key in
       let nonce = Mirage_crypto_rng.generate 12 in
-      let encrypted_salt = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce salt in
-      let encrypted_salt_with_nonce = nonce ^ encrypted_salt in
-      ignore (db_exec_update db "INSERT INTO setting(name, value) VALUES('index_salt', ?)" [| Data.TEXT encrypted_salt_with_nonce |]);
-      salt
+      let encrypted_key = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce key in
+      let encrypted_key_with_nonce = nonce ^ encrypted_key in
+      ignore (db_exec_update db "INSERT INTO setting(name, value) VALUES(?, ?)"
+                [| Data.TEXT setting_name; Data.TEXT encrypted_key_with_nonce |]);
+      key
   | row :: _ ->
     (match row.(0) |> Data.to_string with
      | None -> failwith "Erreur de conversion SQL"
-     | Some encrypted_salt_with_nonce ->
-       let nonce = String.sub encrypted_salt_with_nonce 0 12 in
-       let encrypted_salt = String.sub encrypted_salt_with_nonce 12 (String.length encrypted_salt_with_nonce - 12) in
+     | Some encrypted_key_with_nonce ->
+       let nonce = String.sub encrypted_key_with_nonce 0 12 in
+       let encrypted_key = String.sub encrypted_key_with_nonce 12 (String.length encrypted_key_with_nonce - 12) in
        let cipher = Mirage_crypto.AES.GCM.of_secret master_key in
-       (match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:cipher ~nonce encrypted_salt with
-        | Some salt -> salt
+       (match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:cipher ~nonce encrypted_key with
+        | Some key -> key
         | None -> failwith "Erreur de déchiffrement"))
   | exception _ -> failwith "Erreur de conversion SQL"
+
+let get_or_create_index_salt db master_key =
+  get_or_create_master_wrapped_key db ~setting_name:"index_salt" master_key
+
+(* Wraps every page's own AES key (see [insert_document]/[add_page_to_document]),
+   instead of the master key wrapping each of them directly. *)
+let get_or_create_page_wrap_key db master_key =
+  get_or_create_master_wrapped_key db ~setting_name:"page_wrap_key" master_key
 
 let insert_document db filename master_key no_index =
   let ic = open_in_bin filename in
@@ -151,10 +166,11 @@ let insert_document db filename master_key no_index =
       let encrypted_binary = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce content in
       let encrypted_content = nonce ^ encrypted_binary in
 
-      let master_cipher = Mirage_crypto.AES.GCM.of_secret master_key in
-      let master_nonce = Mirage_crypto_rng.generate 12 in
-      let encrypted_key = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:master_cipher ~nonce:master_nonce page_key in
-      let encrypted_key_with_nonce = master_nonce ^ encrypted_key in
+      let page_wrap_key = get_or_create_page_wrap_key db master_key in
+      let wrap_cipher = Mirage_crypto.AES.GCM.of_secret page_wrap_key in
+      let wrap_nonce = Mirage_crypto_rng.generate 12 in
+      let encrypted_key = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:wrap_cipher ~nonce:wrap_nonce page_key in
+      let encrypted_key_with_nonce = wrap_nonce ^ encrypted_key in
 
       ignore (db_exec_update db
         "INSERT INTO page(document_id, \"order\", binary, content_length, key, sha256)
@@ -245,50 +261,32 @@ let get_pages db document_id : page list =
       }
     ) results
 
-let decrypt_page page master_key =
-  let nonce = String.sub page.key 0 12 in
-  let encrypted_key = String.sub page.key 12 (String.length page.key - 12) in
-  let master_key_conv = Mirage_crypto.AES.GCM.of_secret master_key in
-  match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:master_key_conv ~nonce encrypted_key with
-  | Some key ->
-      let cipher = Mirage_crypto.AES.GCM.of_secret key in
-      let nonce = String.sub page.binary 0 12 in
-      let encrypted_binary = String.sub page.binary 12 (String.length page.binary - 12) in
-      (match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:cipher ~nonce encrypted_binary with
-       | Some binary -> Ok binary
-       | None -> Error "Erreur de déchiffrement")
-  | None -> Error "Erreur de déchiffrement"
+let decrypt_page db page master_key =
+  match (try Some (get_or_create_page_wrap_key db master_key) with Failure _ -> None) with
+  | None -> Result.Error "Erreur de déchiffrement"
+  | Some page_wrap_key ->
+    let nonce = String.sub page.key 0 12 in
+    let encrypted_key = String.sub page.key 12 (String.length page.key - 12) in
+    let wrap_cipher = Mirage_crypto.AES.GCM.of_secret page_wrap_key in
+    match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:wrap_cipher ~nonce encrypted_key with
+    | Some key ->
+        let cipher = Mirage_crypto.AES.GCM.of_secret key in
+        let nonce = String.sub page.binary 0 12 in
+        let encrypted_binary = String.sub page.binary 12 (String.length page.binary - 12) in
+        (match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:cipher ~nonce encrypted_binary with
+         | Some binary -> Result.Ok binary
+         | None -> Result.Error "Erreur de déchiffrement")
+    | None -> Result.Error "Erreur de déchiffrement"
 
 (* A document may have several pages; consulting/exporting it always shows
    the first one, ordered by ["order"]. *)
 let decrypt_first_page db document_id master_key =
   match get_first_page db document_id with
   | None -> Result.Error "Ce document n'a aucune page"
-  | Some page -> decrypt_page page master_key
+  | Some page -> decrypt_page db page master_key
 
 let get_or_create_tag_key db master_key =
-  let result = db_exec_query db "SELECT value FROM setting WHERE name = 'tag_key'" [||] in
-  match result with
-  | [] ->
-      let _ = Crypt.use_dev_urandom () in
-      let key = Mirage_crypto_rng.generate 32 in
-      let cipher = Mirage_crypto.AES.GCM.of_secret master_key in
-      let nonce = Mirage_crypto_rng.generate 12 in
-      let encrypted_key = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce key in
-      let encrypted_key_with_nonce = nonce ^ encrypted_key in
-      ignore (db_exec_update db "INSERT INTO setting(name, value) VALUES('tag_key', ?)" [| Data.TEXT encrypted_key_with_nonce |]);
-      key
-  | row :: _ ->
-    (match row.(0) |> Data.to_string with
-     | None -> failwith "Erreur de conversion SQL"
-     | Some encrypted_key_with_nonce ->
-       let nonce = String.sub encrypted_key_with_nonce 0 12 in
-       let encrypted_key = String.sub encrypted_key_with_nonce 12 (String.length encrypted_key_with_nonce - 12) in
-       let master_key_conv = Mirage_crypto.AES.GCM.of_secret master_key in
-       (match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:master_key_conv ~nonce encrypted_key with
-        | Some key -> key
-        | None -> failwith "Erreur de déchiffrement"))
-  | exception _ -> failwith "Erreur de conversion SQL"
+  get_or_create_master_wrapped_key db ~setting_name:"tag_key" master_key
 
 (* Nonce derived from the tag key and plaintext so that the same tag always
    encrypts to the same ciphertext: needed for exact-match search and for
@@ -691,7 +689,7 @@ let reindex_document db document_id master_key =
       with Not_found -> ""
     in
     List.iter (fun page ->
-        match decrypt_page page master_key with
+        match decrypt_page db page master_key with
         | Error _ -> ()
         | Ok content ->
           let temp_file = Filename.temp_file "perdoc_reindex" ext in
@@ -753,6 +751,53 @@ let merge_documents db target_id source_ids master_key =
       ignore (reindex_document db target_id master_key);
       Result.Ok ()
     end
+
+(* Decrypts an [old_key]-wrapped blob (nonce ^ ciphertext, as stored by
+   [get_or_create_master_wrapped_key]) and re-wraps its plaintext under
+   [new_key] with a fresh nonce. *)
+let rewrap_with_new_key ~old_key ~new_key encrypted_with_nonce =
+  let nonce = String.sub encrypted_with_nonce 0 12 in
+  let ciphertext = String.sub encrypted_with_nonce 12 (String.length encrypted_with_nonce - 12) in
+  let old_cipher = Mirage_crypto.AES.GCM.of_secret old_key in
+  match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:old_cipher ~nonce ciphertext with
+  | None -> None
+  | Some plaintext ->
+    let _ = Crypt.use_dev_urandom () in
+    let new_cipher = Mirage_crypto.AES.GCM.of_secret new_key in
+    let new_nonce = Mirage_crypto_rng.generate 12 in
+    let new_ciphertext = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:new_cipher ~nonce:new_nonce plaintext in
+    Some (new_nonce ^ new_ciphertext)
+
+(* Changes the master key. Every secret it protects - [index_salt],
+   [tag_key], [page_wrap_key] - is wrapped directly and only once in
+   [setting], regardless of how many tags/pages/index entries it in turn
+   protects, so rotating the master key only ever has to re-wrap these rows:
+   no page, tag or index row is touched. Runs in a transaction so a wrong
+   [old_key] leaves the database untouched. *)
+let change_master_key db old_key new_key =
+  ignore (exec db "BEGIN TRANSACTION");
+  let settings = db_exec_query db
+      "SELECT name, value FROM setting WHERE name IN ('index_salt', 'tag_key', 'page_wrap_key')" [||]
+  in
+  let result =
+    List.fold_left (fun acc row ->
+        match acc with
+        | Result.Error _ -> acc
+        | Result.Ok () ->
+          (match row.(0) |> Data.to_string, row.(1) |> Data.to_string with
+           | Some name, Some value ->
+             (match rewrap_with_new_key ~old_key ~new_key value with
+              | None -> Result.Error (Printf.sprintf "Unable to decrypt setting %s with the given key" name)
+              | Some new_value ->
+                ignore (db_exec_update db "UPDATE setting SET value = ? WHERE name = ?"
+                          [| Data.TEXT new_value; Data.TEXT name |]);
+                Result.Ok ())
+           | _ -> Result.Error "Erreur de conversion SQL")
+      ) (Result.Ok ()) settings
+  in
+  match result with
+  | Result.Error msg -> ignore (exec db "ROLLBACK"); Result.Error msg
+  | Result.Ok () -> ignore (exec db "COMMIT"); Result.Ok ()
 
 let create_database_schema db =
   let queries = [
@@ -834,10 +879,11 @@ let add_page_to_document db document_id filename master_key no_index =
   let encrypted_binary = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce content in
   let encrypted_content = nonce ^ encrypted_binary in
 
-  let master_cipher = Mirage_crypto.AES.GCM.of_secret master_key in
-  let master_nonce = Mirage_crypto_rng.generate 12 in
-  let encrypted_key = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:master_cipher ~nonce:master_nonce page_key in
-  let encrypted_key_with_nonce = master_nonce ^ encrypted_key in
+  let page_wrap_key = get_or_create_page_wrap_key db master_key in
+  let wrap_cipher = Mirage_crypto.AES.GCM.of_secret page_wrap_key in
+  let wrap_nonce = Mirage_crypto_rng.generate 12 in
+  let encrypted_key = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:wrap_cipher ~nonce:wrap_nonce page_key in
+  let encrypted_key_with_nonce = wrap_nonce ^ encrypted_key in
 
   ignore (db_exec_update db
     "INSERT INTO page(document_id, \"order\", binary, content_length, key, sha256)
