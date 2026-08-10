@@ -8,6 +8,7 @@ type document = {
   created_at : string;
   filename : string;
   mimetype : string;
+  title : string option;
 }
 
 (* A document can be composed of several files (e.g. several scanned
@@ -572,6 +573,10 @@ let update_date_to_document db document_id (date : string) =
   ignore (db_exec_update db "UPDATE document SET user_date = ? WHERE id = ?"
     [| Data.TEXT date; Data.INT (Int64.of_int document_id) |])
 
+let update_title_to_document db document_id (title : string) =
+  ignore (db_exec_update db "UPDATE document SET title = ? WHERE id = ?"
+    [| Data.TEXT title; Data.INT (Int64.of_int document_id) |])
+
 (* How many stemmed-word positions apart two matched query terms may be for
    a document to get the "terms are close together" ranking boost. *)
 let search_proximity_window = 5
@@ -614,7 +619,7 @@ let text_search_rank db document_id hashed_stems =
   (matched_count, min_distance)
 
 let search_documents db search_text date mime filename tags master_key : document list =
-  let query = ref "SELECT d.id, d.created_at, d.filename, d.mime_type FROM document AS d" in
+  let query = ref "SELECT d.id, d.created_at, d.filename, d.mime_type, d.title FROM document AS d" in
   let params = ref [] in
   let where_clause = ref false in
   (* Set when [search_text] is given: the hashed stems of the search
@@ -715,6 +720,7 @@ let search_documents db search_text date mime filename tags master_key : documen
       mimetype = (match row.(3) |> Data.to_string with
           | Some i -> i
           | None -> failwith "Erreur de conversion SQL");
+      title = row.(4) |> Data.to_string;
     }
   ) rows in
 
@@ -734,7 +740,7 @@ let search_documents db search_text date mime filename tags master_key : documen
 
 let get_document db document_id : document option =
   let results = db_exec_query db
-    "SELECT filename, created_at, mime_type FROM document WHERE id = ?"
+    "SELECT filename, created_at, mime_type, title FROM document WHERE id = ?"
     [| Data.INT (Int64.of_int document_id) |]
   in
   match results with
@@ -751,6 +757,7 @@ let get_document db document_id : document option =
         mimetype = (match row.(2) |> Data.to_string with
           | Some i -> i
           | None -> failwith "Erreur de conversion SQL");
+        title = row.(3) |> Data.to_string;
       }
   | exception _ -> None
 
@@ -900,7 +907,8 @@ let create_database_schema db =
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       user_date TIMESTAMP,
       filename string,
-      mime_type string
+      mime_type string,
+      title string
     );";
     "CREATE TABLE IF NOT EXISTS page(
       id integer PRIMARY KEY,

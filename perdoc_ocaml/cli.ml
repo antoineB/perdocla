@@ -25,6 +25,7 @@ type get_command = {
   id : int;
   tags : string option;
   date : string option;
+  title : string option;
   output : string option;
   consult : bool;
   add_page : string option;
@@ -37,7 +38,8 @@ let run_list_command (db : Sqlite3.db) (cmd : list_command) =
   let tags = List.map String.trim cmd.tags in
   let documents = Common.search_documents db cmd.search cmd.date cmd.mime cmd.filename tags cmd.key in
   List.iter (fun doc ->
-    Printf.printf "%d: %s (%s)\n" doc.Common.id doc.filename doc.created_at
+    let name = match doc.Common.title with Some t -> t | None -> doc.Common.filename in
+    Printf.printf "%d: %s (%s)\n" doc.Common.id name doc.created_at
   ) documents
 
 (* Add command implementation *)
@@ -96,7 +98,8 @@ let run_get_command db (cmd : get_command) =
   match doc with
   | None -> Printf.printf "No document with this id\n"; Ok ()
   | Some doc ->
-    Printf.printf "%d: %s (%s)\n" doc.Common.id doc.Common.filename doc.Common.created_at;
+    let name = match doc.Common.title with Some t -> t | None -> doc.Common.filename in
+    Printf.printf "%d: %s (%s)\n" doc.Common.id name doc.Common.created_at;
 
     (* Handle tags *)
     (match cmd.tags with
@@ -110,6 +113,11 @@ let run_get_command db (cmd : get_command) =
      | Some date_str ->
        let _ = Common.check_date date_str in
        Common.update_date_to_document db doc.Common.id date_str
+     | None -> ());
+
+    (* Handle title *)
+    (match cmd.title with
+     | Some title -> Common.update_title_to_document db doc.Common.id title
      | None -> ());
 
     (* Handle add-page *)
@@ -304,23 +312,24 @@ let setup_cli () =
     let id       = Arg.(required & pos 0 (some int) None & info [] ~docv:"ID") in
     let tags     = Arg.(value & opt (some string) None & info ["tags"]   ~docv:"TAGS"   ~doc:"Tags to add to the document") in
     let date     = Arg.(value & opt (some string) None & info ["date"]   ~docv:"DATE"   ~doc:"Date to add to the document") in
+    let title    = Arg.(value & opt (some string) None & info ["title"]  ~docv:"TITLE"  ~doc:"Title to set on the document") in
     let output   = Arg.(value & opt (some string) None & info ["output"] ~docv:"OUTPUT" ~doc:"File where to write the content") in
     let consult  = Arg.(value & flag & info ["consult"] ~doc:"Consult file using default program") in
     let add_page = Arg.(value & opt (some string) None & info ["add-page"] ~docv:"FILE" ~doc:"Add a file as a new page of this document") in
     let reindex  = Arg.(value & flag & info ["reindex"] ~doc:"Rebuild the inverted index for this document") in
     let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
 
-    let term = Term.(const (fun id tags date output consult add_page reindex db_opt key_filename ->
+    let term = Term.(const (fun id tags date title output consult add_page reindex db_opt key_filename ->
         let db = match db_opt with
           | Some db -> db
           | None -> failwith "Database file path is required"
         in
         let master_key = read_crypt_key key_filename in
-        let cmd = { id; tags; date; output; consult; add_page; reindex; key = master_key } in
+        let cmd = { id; tags; date; title; output; consult; add_page; reindex; key = master_key } in
         let db_conn = get_connection db in
         ignore (run_get_command db_conn cmd);
         0
-      ) $ id $ tags $ date $ output $ consult $ add_page $ reindex $ db_arg $ key_filename)
+      ) $ id $ tags $ date $ title $ output $ consult $ add_page $ reindex $ db_arg $ key_filename)
     in
     Cmd.v (Cmd.info "get" ~doc:"Get document") term
   in
