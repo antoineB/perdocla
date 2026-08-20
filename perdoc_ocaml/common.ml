@@ -172,6 +172,15 @@ let extract_date_from_text text =
     in
     Some (Printf.sprintf "%04d-%02d-%02d" y m d)
 
+(* Fingerprint of a page's plaintext, stored in [page.sha256] and used to
+   recognise a file that is already in the database. Must be a collision
+   resistant hash: a collision here makes a *different* document look like
+   one already stored, so it is silently dropped. The stdlib's [Digest] is
+   MD5 - where collisions are cheap to construct - so this goes through
+   digestif instead, which is also what the inverted index uses. *)
+let content_fingerprint content =
+  Digestif.SHA256.(to_hex (digest_string content))
+
 let insert_document db filename master_key no_index =
   let ic = open_in_bin filename in
   let content =
@@ -182,7 +191,7 @@ let insert_document db filename master_key no_index =
     Bytes.to_string buf
   in
 
-  let sha256 = Digest.string content |> Digest.to_hex in
+  let sha256 = content_fingerprint content in
 
   let existing = db_exec_query db
     "SELECT p.document_id
@@ -995,7 +1004,7 @@ let add_page_to_document db document_id filename master_key no_index =
     Bytes.to_string buf
   in
 
-  let sha256 = Digest.string content |> Digest.to_hex in
+  let sha256 = content_fingerprint content in
 
   let next_order =
     let result = db_exec_query db
