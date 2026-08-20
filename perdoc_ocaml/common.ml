@@ -75,8 +75,22 @@ let get_or_create_master_wrapped_key db ~setting_name master_key =
         | None -> failwith "Erreur de déchiffrement"))
   | exception _ -> failwith "Erreur de conversion SQL"
 
+(* Every secret held wrapped under the master key, i.e. exactly the rows
+   [change_master_key] has to re-wrap when the master key is rotated. Listed
+   once, here, so that adding a secret cannot silently leave it behind on
+   rotation - which would make it undecryptable afterwards. *)
+let master_wrapped_setting_names = [ "index_salt"; "tag_key"; "page_wrap_key"; "fingerprint_key" ]
+
 let get_or_create_index_salt db master_key =
   get_or_create_master_wrapped_key db ~setting_name:"index_salt" master_key
+
+(* Keys the [page.sha256] de-duplication fingerprint (see
+   [content_fingerprint]). Without it that column would be a plain hash of
+   the *decrypted* page, letting anyone holding the database file test
+   whether a document they already have is stored in it - defeating the
+   point of encrypting the pages. *)
+let get_or_create_fingerprint_key db master_key =
+  get_or_create_master_wrapped_key db ~setting_name:"fingerprint_key" master_key
 
 (* Wraps every page's own AES key (see [insert_document]/[add_page_to_document]),
    instead of the master key wrapping each of them directly. *)
@@ -177,9 +191,14 @@ let extract_date_from_text text =
    resistant hash: a collision here makes a *different* document look like
    one already stored, so it is silently dropped. The stdlib's [Digest] is
    MD5 - where collisions are cheap to construct - so this goes through
-   digestif instead, which is also what the inverted index uses. *)
-let content_fingerprint content =
-  Digestif.SHA256.(to_hex (digest_string content))
+   digestif instead, which is also what the inverted index uses.
+
+   Keyed (see [get_or_create_fingerprint_key]) rather than a bare hash, so
+   that the column cannot be used to confirm a guessed document without the
+   master key. De-duplication still works: HMAC is deterministic, so the
+   same content always yields the same fingerprint for a given database. *)
+let content_fingerprint fingerprint_key content =
+  Digestif.SHA256.(to_hex (hmac_string ~key:fingerprint_key content))
 
 let insert_document db filename master_key no_index =
   let ic = open_in_bin filename in
@@ -191,7 +210,7 @@ let insert_document db filename master_key no_index =
     Bytes.to_string buf
   in
 
-  let sha256 = content_fingerprint content in
+  let sha256 = content_fingerprint (get_or_create_fingerprint_key db master_key) content in
 
   let existing = db_exec_query db
     "SELECT p.document_id
@@ -916,16 +935,18 @@ let rewrap_with_new_key ~old_key ~new_key encrypted_with_nonce =
     let new_ciphertext = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:new_cipher ~nonce:new_nonce plaintext in
     Some (new_nonce ^ new_ciphertext)
 
-(* Changes the master key. Every secret it protects - [index_salt],
-   [tag_key], [page_wrap_key] - is wrapped directly and only once in
+(* Changes the master key. Every secret it protects - the
+   [master_wrapped_setting_names] rows - is wrapped directly and only once in
    [setting], regardless of how many tags/pages/index entries it in turn
    protects, so rotating the master key only ever has to re-wrap these rows:
    no page, tag or index row is touched. Runs in a transaction so a wrong
    [old_key] leaves the database untouched. *)
 let change_master_key db old_key new_key =
   ignore (exec db "BEGIN TRANSACTION");
+  let placeholders = String.concat ", " (List.map (fun _ -> "?") master_wrapped_setting_names) in
   let settings = db_exec_query db
-      "SELECT name, value FROM setting WHERE name IN ('index_salt', 'tag_key', 'page_wrap_key')" [||]
+      (Printf.sprintf "SELECT name, value FROM setting WHERE name IN (%s)" placeholders)
+      (Array.of_list (List.map (fun name -> Data.TEXT name) master_wrapped_setting_names))
   in
   let result =
     List.fold_left (fun acc row ->
@@ -1004,7 +1025,7 @@ let add_page_to_document db document_id filename master_key no_index =
     Bytes.to_string buf
   in
 
-  let sha256 = content_fingerprint content in
+  let sha256 = content_fingerprint (get_or_create_fingerprint_key db master_key) content in
 
   let next_order =
     let result = db_exec_query db
