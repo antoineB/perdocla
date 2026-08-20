@@ -125,35 +125,38 @@ let make_browsable_file_entry ~(parent : Window.window_t) ?placeholder () =
 
 (* A checkbox per existing tag, followed by one or more text fields (each
    for one brand-new tag not yet in the database) and a "+" button that
-   appends another such field. Every new field is inserted right after the
-   previous one, so the "+" button - appended once, last - always stays at
-   the end of the row. *)
+   appends another such field. The row is a FlowBox rather than a plain
+   horizontal box so that once there are more than 5 tags it wraps onto
+   further lines (5 per line) instead of growing off-screen. Every new
+   field is re-appended right before the "+" button, so the button -
+   removed and re-appended each time - always stays last. *)
 let make_tags_row ?(preselected = []) db master_key =
-  let tags_box = Box.new_ `HORIZONTAL 8 in
-  let last_widget = ref None in
-  let append_after widget =
-    tags_box#insert_child_after widget !last_widget;
-    last_widget := Some widget
-  in
+  let tags_box = Flow_box.new_ () in
+  tags_box#set_selection_mode `NONE;
+  tags_box#set_max_children_per_line 5;
+  tags_box#set_column_spacing 8;
+  tags_box#set_row_spacing 8;
   let tag_checks =
     List.map
       (fun (tag, _count) ->
         let cb = Check_button.new_with_label (Some tag) in
         if List.mem tag preselected then cb#set_active true;
-        append_after (cb :> Widget.widget_t);
+        tags_box#append (cb :> Widget.widget_t);
         (tag, cb))
       (try Common.list_tags db master_key with _ -> [])
   in
   let new_tag_entries = ref [] in
+  let plus_btn = Button.new_with_label "+" in
+  tags_box#append (plus_btn :> Widget.widget_t);
   let add_new_tag_field () =
     let entry = make_entry ~placeholder:"new tag" () in
     new_tag_entries := !new_tag_entries @ [ entry ];
-    append_after (entry :> Widget.widget_t)
+    tags_box#remove (plus_btn :> Widget.widget_t);
+    tags_box#append (entry :> Widget.widget_t);
+    tags_box#append (plus_btn :> Widget.widget_t)
   in
   add_new_tag_field ();
-  let plus_btn = Button.new_with_label "+" in
   ignore (plus_btn#on_clicked ~callback:add_new_tag_field ());
-  tags_box#append (plus_btn :> Widget.widget_t);
   let selected_tags () =
     let from_checks =
       List.filter_map (fun (tag, cb) -> if cb#get_active () then Some tag else None) tag_checks
@@ -454,17 +457,14 @@ let build_list_tab ~(parent : Window.window_t) db master_key =
      database; the caller re-runs it every time this tab is switched to,
      so tags added elsewhere (e.g. the Add tab) show up without restarting
      the app. *)
-  let tags_box = Box.new_ `HORIZONTAL 8 in
+  let tags_box = Flow_box.new_ () in
+  tags_box#set_selection_mode `NONE;
+  tags_box#set_max_children_per_line 5;
+  tags_box#set_column_spacing 8;
+  tags_box#set_row_spacing 8;
   let tag_checks = ref [] in
   let refresh_tags () =
-    let rec remove_all_children () =
-      match tags_box#get_first_child () with
-      | Some child ->
-          tags_box#remove child;
-          remove_all_children ()
-      | None -> ()
-    in
-    remove_all_children ();
+    tags_box#remove_all ();
     tag_checks :=
       List.map
         (fun (tag, _count) ->
