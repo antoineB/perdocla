@@ -1,6 +1,11 @@
 (* Cryptography module for perdoc - OCaml version with stdlib only *)
 module Urandom = Urandom
 
+(* Must be called exactly once, at program startup (see [Main] and [Gui]).
+   Each call opens a fresh /dev/urandom file descriptor that is only ever
+   closed at process exit, so calling this more than once - e.g. once per
+   document inserted - leaks one fd per call and eventually exhausts the
+   process's fd limit (EMFILE) on a large batch import. *)
 let use_dev_urandom () =
   let g = Mirage_crypto_rng.create (module Urandom) in
   Mirage_crypto_rng.set_default_generator g
@@ -17,7 +22,6 @@ let read_file filename =
 let encrypt_file filename key =
   let content = read_file filename in
   let cipher = Mirage_crypto.AES.GCM.of_secret key in
-  let _ = use_dev_urandom () in
   let nonce = Mirage_crypto_rng.generate 12 in
   let ciphertext = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:cipher ~nonce content in
   nonce ^ ciphertext
@@ -126,7 +130,6 @@ let kdf_params_of_string s =
   | _ -> Error (Printf.sprintf "Unsupported key derivation scheme in %S" s)
 
 let generate_kdf_params () =
-  let _ = use_dev_urandom () in
   { iterations = default_kdf_iterations; salt = Mirage_crypto_rng.generate kdf_salt_length }
 
 let derive_key params passphrase =

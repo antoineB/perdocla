@@ -4,6 +4,7 @@ module Cli = Cli
 
 let main () =
   Printexc.record_backtrace true;
+  Crypt.use_dev_urandom ();
   match Cli.exec () with
   | Ok () -> ()
   | Error msg -> Printf.eprintf "Error: %s\n" msg

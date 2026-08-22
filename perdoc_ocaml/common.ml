@@ -91,7 +91,6 @@ let get_or_create_master_wrapped_key db ~setting_name master_key =
   let result = db_exec_query db "SELECT value FROM setting WHERE name = ?" [| Data.TEXT setting_name |] in
   match result with
   | [] ->
-      let _ = Crypt.use_dev_urandom () in
       let key = Mirage_crypto_rng.generate 32 in
       let cipher = Mirage_crypto.AES.GCM.of_secret master_key in
       let nonce = Mirage_crypto_rng.generate 12 in
@@ -313,7 +312,6 @@ let insert_document db filename master_key no_index =
       in
       let id = last_insert_rowid db |> Int64.to_int in
 
-      let _ = Crypt.use_dev_urandom () in
       let page_key = Mirage_crypto_rng.generate 32 in
 
       let cipher = Mirage_crypto.AES.GCM.of_secret page_key in
@@ -966,7 +964,6 @@ let rewrap_with_new_key ~old_key ~new_key encrypted_with_nonce =
   match Mirage_crypto.AES.GCM.authenticate_decrypt ~key:old_cipher ~nonce ciphertext with
   | None -> None
   | Some plaintext ->
-    let _ = Crypt.use_dev_urandom () in
     let new_cipher = Mirage_crypto.AES.GCM.of_secret new_key in
     let new_nonce = Mirage_crypto_rng.generate 12 in
     let new_ciphertext = Mirage_crypto.AES.GCM.authenticate_encrypt ~key:new_cipher ~nonce:new_nonce plaintext in
@@ -1079,7 +1076,6 @@ let add_page_to_document db document_id filename master_key no_index =
     | [] -> 1
   in
 
-  let _ = Crypt.use_dev_urandom () in
   let page_key = Mirage_crypto_rng.generate 32 in
   let cipher = Mirage_crypto.AES.GCM.of_secret page_key in
   let nonce = Mirage_crypto_rng.generate 12 in
