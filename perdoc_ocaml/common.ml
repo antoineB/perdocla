@@ -45,6 +45,43 @@ let db_exec_update (db : db) query params =
 
 (* Database operations *)
 
+(* Where the KDF parameters for a human-typed master key live. Unlike every
+   other [setting] row this one is stored in the clear, because it is what
+   turns the typed text into the key the others are encrypted with. *)
+let kdf_setting_name = "kdf_params"
+
+let read_setting db name =
+  match db_exec_query db "SELECT value FROM setting WHERE name = ?" [| Data.TEXT name |] with
+  | row :: _ -> row.(0) |> Data.to_string
+  | [] -> None
+
+(* Turns the master key typed by a user (see the GUI's [ask_master_key])
+   into the actual AES-256 key, stretching it so that guessing it offline
+   costs [Crypt.default_kdf_iterations] HMACs per attempt instead of a
+   single AES-GCM open.
+
+   Every database goes through the KDF: one with an existing [kdf_params]
+   row derives with it, and one without gets a salt generated and stored on
+   the spot. There is no fallback to using the typed text as the raw key.
+
+   Key *files* never come through here - they are full-entropy random keys
+   already (see [Crypt.read_key_file]) and gain nothing from stretching. *)
+let master_key_of_passphrase db passphrase =
+  match read_setting db kdf_setting_name with
+  | Some params -> (
+      match Crypt.kdf_params_of_string params with
+      | Ok params -> Ok (Crypt.derive_key params passphrase)
+      | Error _ as e -> e)
+  | None ->
+      if String.length passphrase < 8 then
+        Error "The master key must be at least 8 characters long"
+      else begin
+        let params = Crypt.generate_kdf_params () in
+        ignore (db_exec_update db "INSERT INTO setting(name, value) VALUES(?, ?)"
+                  [| Data.TEXT kdf_setting_name; Data.TEXT (Crypt.kdf_params_to_string params) |]);
+        Ok (Crypt.derive_key params passphrase)
+      end
+
 (* A 32-byte secret generated once and stored, wrapped under the master key,
    in [setting(name = setting_name)]. Indirecting through one of these
    (rather than wrapping many things with the master key directly) means a

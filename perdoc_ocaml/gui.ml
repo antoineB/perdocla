@@ -774,7 +774,7 @@ let ask_database_path ~(parent : Window.window_t) ~on_cancel on_chosen =
        ());
   dialog#present ()
 
-let ask_master_key ~(parent : Window.window_t) ~on_cancel on_key =
+let ask_master_key ~(parent : Window.window_t) ~db ~on_cancel on_key =
   let dialog = Dialog.new_ () in
   dialog#set_title (Some "Master key");
   dialog#set_transient_for (Some parent);
@@ -807,12 +807,19 @@ let ask_master_key ~(parent : Window.window_t) ~on_cancel on_key =
   ignore
     (dialog#on_response
        ~callback:(fun ~response_id ->
-         if response_id = response_ok then
-           match Crypt.parse_key ~what:"The master key" (key_entry#get_text ()) with
+         if response_id = response_ok then begin
+           (* Key stretching costs ~1s (see [Common.master_key_of_passphrase])
+              and blocks the main loop, so the label is set and the pending
+              events drained *first* - otherwise the message would only be
+              painted once the work it announces is already over. *)
+           error_label#set_text "Dérivation de la clé…";
+           while Ocgtk_gtk.GMain.iteration false do () done;
+           match Common.master_key_of_passphrase db (key_entry#get_text ()) with
            | Ok key ->
                dialog#destroy ();
                on_key key
            | Error msg -> error_label#set_text msg
+         end
          else begin
            dialog#destroy ();
            on_cancel ()
@@ -878,7 +885,7 @@ and open_database ~(window : Window.window_t) ~on_cancel db_path =
   Common.create_database_schema db;
   Config.save_db_path db_path;
   window#set_title (Some (Printf.sprintf "perdoc — %s" db_path));
-  ask_master_key ~parent:window ~on_cancel (fun master_key ->
+  ask_master_key ~parent:window ~db ~on_cancel (fun master_key ->
       build_window window db_path db master_key)
 
 let activate app =
