@@ -544,7 +544,7 @@ let build_encrypt_tab () =
   let vbox = make_tab_container () in
   let grid = make_grid () in
   let db_entry = make_entry ~placeholder:"/path/to/perdoc.db (file to encrypt)" () in
-  let key_entry = make_entry ~placeholder:"/path/to/key (read, or generated if missing)" () in
+  let key_entry = make_entry ~placeholder:"/path/to/key" () in
   let output_entry = make_entry ~placeholder:"/path/to/encrypted-output" () in
   add_row grid 0 "Database file:" (db_entry :> Widget.widget_t);
   add_row grid 1 "Key file:" (key_entry :> Widget.widget_t);
@@ -561,12 +561,11 @@ let build_encrypt_tab () =
              let key_filename = key_entry#get_text () in
              if key_filename = "" then failwith "The filename of the key is not set";
              let key_exists = try let _ = Unix.stat key_filename in true with Unix.Unix_error _ -> false in
+             if not key_exists then failwith "key filename doesn't exist";
              let key =
-               if key_exists then
-                 match Crypt.read_key_file key_filename with
-                 | Ok k -> k
-                 | Error msg -> failwith ("Error reading key: " ^ msg)
-               else Crypt.generate_key key_filename
+               match Crypt.read_key_file key_filename with
+               | Ok k -> k
+               | Error msg -> failwith ("Error reading key: " ^ msg)
              in
              let content = Crypt.encrypt_file (db_entry#get_text ()) key in
              let output_filename = output_entry#get_text () in

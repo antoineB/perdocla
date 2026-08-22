@@ -13,22 +13,6 @@ let read_file filename =
   close_in ic;
   Bytes.to_string buf
 
-(* Only ever used for key files, hence 0600 rather than [open_out_bin]'s
-   0666-minus-umask: a master key readable by every other account on the
-   machine defeats the point of encrypting anything. [open_out_gen] applies
-   the mode on creation only, so an already-existing (and possibly
-   world-readable) file is tightened explicitly. *)
-let write_file filename content =
-  let oc = open_out_gen [ Open_wronly; Open_creat; Open_trunc; Open_binary ] 0o600 filename in
-  Fun.protect ~finally:(fun () -> close_out oc) (fun () -> output_string oc content);
-  try Unix.chmod filename 0o600 with Unix.Unix_error _ -> ()
-
-(* Key generation *)
-let generate_key key_filename =
-  let key = Mirage_crypto_rng.generate 32 in
-  write_file key_filename (Hex.to_string (Hex.of_cstruct (Cstruct.of_string key)));
-  key
-
 (* File encryption *)
 let encrypt_file filename key =
   let content = read_file filename in
@@ -68,10 +52,9 @@ let parse_key ~what content =
     else
       Error (Printf.sprintf "%s should be 32 bytes length" what)
 
-(* Key file reading. A key file holds 32 bytes straight from the system RNG
-   (see [generate_key]), so it is already a full-entropy AES key and is used
-   as-is - unlike a key typed by a human, which must go through the KDF
-   below. *)
+(* Key file reading. A key file is expected to hold 32 bytes of full-entropy
+   key material supplied by the user, so it is used as-is - unlike a key
+   typed by a human, which must go through the KDF below. *)
 let read_key_file filename =
   parse_key ~what:(Printf.sprintf "The file %s" filename) (read_file filename)
 
