@@ -71,9 +71,9 @@ echo "== setup =="
 "$BIN" createdb --db "$DB" >/dev/null 2>&1
 [[ -f "$DB" ]] && ok "createdb creates the database file" || ko "createdb creates the database file"
 
-# 32 raw bytes is a valid key file (no hex-encoding required, see Crypt.read_key_file).
-head -c 32 /dev/urandom > "$KEY"
-assert_equal "generated key file is 32 bytes" "$(stat -c%s "$KEY")" "32"
+# --key holds the human-typed master passphrase (stretched into the actual
+# AES key via Common.master_key_of_passphrase), not a raw key - see cli.ml.
+printf 'correct horse battery staple' > "$KEY"
 
 echo "== add =="
 out=$("$BIN" add "$GUIDE_PDF" --tags guide --key "$KEY" --db "$DB" --no-index 2>&1)

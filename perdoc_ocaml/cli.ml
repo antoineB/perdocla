@@ -238,26 +238,52 @@ let setup_cli () =
       | Error msg -> failwith (Printf.sprintf "Error reading key: %s\n" msg)
   in
 
+  (* [--key] on every command below is the human-typed passphrase (as read
+     by the GUI's [ask_master_key]), not a raw derived key, so it must go
+     through the same KDF as [Common.master_key_of_passphrase] rather than
+     being used as-is. The passphrase is read from a file - not passed
+     inline - only to avoid it leaking through the shell history/process
+     list; a trailing newline (e.g. from `echo pass > file`) is stripped. *)
+  let read_passphrase_file filename =
+    let passphrase_exists =
+      try let _ = Unix.stat filename in true
+      with Unix.Unix_error _ -> false
+    in
+    if not passphrase_exists then
+      failwith "key filename doesn't exists"
+    else
+      let content = Crypt.read_file filename in
+      let len = String.length content in
+      if len > 0 && content.[len - 1] = '\n' then String.sub content 0 (len - 1)
+      else content
+  in
+
+  let derive_master_key db_conn key_filename =
+    match Common.master_key_of_passphrase db_conn (read_passphrase_file key_filename) with
+    | Ok key -> key
+    | Error msg -> failwith msg
+  in
+
   let list_cmd =
     let search   = Arg.(value & opt (some string) None & info ["search"]   ~docv:"SEARCH"   ~doc:"Search phrase: matched against its stemmed words (a document needs only one to show up); results are ranked by how many stems matched, then by how close together they are in the document") in
     let date     = Arg.(value & opt (some string) None & info ["date"]     ~docv:"DATE"     ~doc:"Date of documents: a year (YYYY), a year and month (YYYY-MM), or a full date (YYYY-MM-DD)") in
     let mime     = Arg.(value & opt (some string) None & info ["mime"]     ~docv:"MIME"     ~doc:"Mime type of the documents") in
     let filename = Arg.(value & opt (some string) None & info ["filename"] ~docv:"FILENAME" ~doc:"Documents whose filename contains this substring") in
     let tags     = Arg.(value & opt (some string) None & info ["tags"]     ~docv:"TAGS"     ~doc:"Tags of the filename") in
-    let key_filename = Arg.(value & opt (some string) None & info ["key"]  ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
+    let key_filename = Arg.(value & opt (some string) None & info ["key"]  ~docv:"KEY_FILE" ~doc:"The filename containing the master passphrase to read from") in
 
     let term = Term.(const (fun search date mime filename tags db_opt key_filename ->
         let needs_key = tags <> None || search <> None in
         if needs_key <> (key_filename <> None) then
           failwith "tags/search need key parameter";
         let db = resolve_db_path db_opt in
-        let master_key = Option.map read_crypt_key key_filename in
+        let db_conn = get_connection db in
+        let master_key = Option.map (derive_master_key db_conn) key_filename in
         let cmd = {
           search; date; mime; filename;
           key = master_key;
           tags = (match tags with Some t -> String.split_on_char ',' t | None -> []);
         } in
-        let db_conn = get_connection db in
         run_list_command db_conn cmd;
         0
       ) $ search $ date $ mime $ filename $ tags $ db_arg $ key_filename)
@@ -266,12 +292,12 @@ let setup_cli () =
   in
 
   let tags_cmd =
-    let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
+    let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the master passphrase to read from") in
 
     let term = Term.(const (fun db_opt key_filename ->
         let db = resolve_db_path db_opt in
-        let master_key = read_crypt_key key_filename in
         let db_conn = get_connection db in
+        let master_key = derive_master_key db_conn key_filename in
         run_tags_command db_conn master_key;
         0
       ) $ db_arg $ key_filename)
@@ -283,12 +309,12 @@ let setup_cli () =
     let id        = Arg.(required & pos 0 (some int) None & info [] ~docv:"ID") in
     let limit     = Arg.(value & opt (some int) None & info ["limit"] ~docv:"N" ~doc:"Maximum number of suggestions to show") in
     let threshold = Arg.(value & opt float 0.05 & info ["threshold"] ~docv:"SCORE" ~doc:"Minimum cosine-similarity score (0-1) for a tag to be suggested") in
-    let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
+    let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the master passphrase to read from") in
 
     let term = Term.(const (fun id limit threshold db_opt key_filename ->
         let db = resolve_db_path db_opt in
-        let master_key = read_crypt_key key_filename in
         let db_conn = get_connection db in
+        let master_key = derive_master_key db_conn key_filename in
         run_suggest_tags_command db_conn id master_key limit threshold;
         0
       ) $ id $ limit $ threshold $ db_arg $ key_filename)
@@ -301,14 +327,14 @@ let setup_cli () =
     let filenames = Arg.(non_empty & pos_all string [] & info [] ~docv:"FILENAME"
                             ~doc:"File(s) to add. A single file or directory behaves as before; \
                                    several files are combined into the pages of one document.") in
-    let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE") in
+    let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the master passphrase to read from") in
     let no_index  = Arg.(value & flag & info ["no-index"] ~doc:"Do not build the inverted index for this file") in
 
     let term = Term.(const (fun tags filenames key_filename no_index db_opt ->
         let db = resolve_db_path db_opt in
-        let master_key = read_crypt_key key_filename in
-        let cmd = { tags; filenames; key = master_key; no_index } in
         let db_conn = get_connection db in
+        let master_key = derive_master_key db_conn key_filename in
+        let cmd = { tags; filenames; key = master_key; no_index } in
         (match run_add_command db_conn cmd with
          | Ok () -> 0
          | Error msg -> Printf.eprintf "Error: %s\n" msg; 1)
@@ -326,13 +352,13 @@ let setup_cli () =
     let consult  = Arg.(value & flag & info ["consult"] ~doc:"Consult file using default program") in
     let add_page = Arg.(value & opt (some string) None & info ["add-page"] ~docv:"FILE" ~doc:"Add a file as a new page of this document") in
     let reindex  = Arg.(value & flag & info ["reindex"] ~doc:"Rebuild the inverted index for this document") in
-    let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the key to read from") in
+    let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE" ~doc:"The filename containing the master passphrase to read from") in
 
     let term = Term.(const (fun id tags date title output consult add_page reindex db_opt key_filename ->
         let db = resolve_db_path db_opt in
-        let master_key = read_crypt_key key_filename in
-        let cmd = { id; tags; date; title; output; consult; add_page; reindex; key = master_key } in
         let db_conn = get_connection db in
+        let master_key = derive_master_key db_conn key_filename in
+        let cmd = { id; tags; date; title; output; consult; add_page; reindex; key = master_key } in
         ignore (run_get_command db_conn cmd);
         0
       ) $ id $ tags $ date $ title $ output $ consult $ add_page $ reindex $ db_arg $ key_filename)
@@ -371,12 +397,12 @@ let setup_cli () =
                           ~doc:"Document id(s) whose pages are moved into TARGET_ID; \
                                  emptied of their pages, they are then deleted") in
     let key_filename = Arg.(required & opt (some string) None & info ["key"] ~docv:"KEY_FILE"
-                               ~doc:"The filename containing the key to read from") in
+                               ~doc:"The filename containing the master passphrase to read from") in
 
     let term = Term.(const (fun target sources db_opt key_filename ->
         let db = resolve_db_path db_opt in
-        let master_key = read_crypt_key key_filename in
         let db_conn = get_connection db in
+        let master_key = derive_master_key db_conn key_filename in
         run_merge_command db_conn target sources master_key;
         0
       ) $ target $ sources $ db_arg $ key_filename)
@@ -435,15 +461,15 @@ let setup_cli () =
 
   let change_key_cmd =
     let old_key_filename = Arg.(required & pos 0 (some string) None & info [] ~docv:"OLD_KEY_FILE"
-                                   ~doc:"The filename containing the current master key") in
+                                   ~doc:"The filename containing the current master passphrase") in
     let new_key_filename = Arg.(required & pos 1 (some string) None & info [] ~docv:"NEW_KEY_FILE"
-                                   ~doc:"The filename containing the new master key") in
+                                   ~doc:"The filename containing the new master passphrase") in
 
     let term = Term.(const (fun old_key_filename new_key_filename db_opt ->
         let db = resolve_db_path db_opt in
-        let old_key = read_crypt_key old_key_filename in
-        let new_key = read_crypt_key new_key_filename in
         let db_conn = get_connection db in
+        let old_key = derive_master_key db_conn old_key_filename in
+        let new_key = derive_master_key db_conn new_key_filename in
         match Common.change_master_key db_conn old_key new_key with
         | Ok () ->
           Printf.printf "Master key changed\n";
