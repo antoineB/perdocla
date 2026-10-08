@@ -2,9 +2,9 @@
  (name perdoc_lib)
  (wrapped false)
  (libraries sqlite3 cmdliner yojson mirage-crypto mirage-crypto-rng hex str unix digestif)
- (foreign_stubs (language c) (names libstemmer_stubs))
+ (foreign_stubs (language c) (names libstemmer_stubs prctl_stubs))
  (c_library_flags (-lstemmer))
- (modules cli common config crypt extract_text inverted_index urandom stop_words_fr stop_words_en))
+ (modules cli common config crypt extract_text inverted_index prctl urandom stop_words_fr stop_words_en))
 
 (executable
  (name main)

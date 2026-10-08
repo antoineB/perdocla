@@ -3,6 +3,7 @@
 module Cli = Cli
 
 let main () =
+  Prctl.set_not_dumpable ();
   Printexc.record_backtrace true;
   Crypt.use_dev_urandom ();
   match Cli.exec () with

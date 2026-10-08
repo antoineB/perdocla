@@ -907,6 +907,7 @@ let activate app =
   | None -> ask_database_path ~parent:window ~on_cancel (fun db_path -> open_database ~window ~on_cancel db_path)
 
 let () =
+  Prctl.set_not_dumpable ();
   Crypt.use_dev_urandom ();
   ignore (Ocgtk_gtk.GMain.init ());
   let app = Application.new_ (Some "org.perdoc.Gui") [ `DEFAULT_FLAGS ] in
