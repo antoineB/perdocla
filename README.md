@@ -1,33 +1,48 @@
-Cli to add your personnal document to an sqlite database.
+# Perdoc - OCaml Version
 
-Like https://docs.paperless-ngx.com/
+This is an OCaml conversion of the original Go perdoc project.
 
+## Build Instructions
 
+```bash
+# Install dependencies
+opam install . --deps-only
+
+# Build
+dune build
+
+# Run
+./_build/default/perdoc --help
 ```
-perdocla [-db mydocs.db] subcommand
 
-subcommand:
+## Features
 
-- list [-tags invoices,isp] [-date 2025-01-13] [-mime application/pdf] [-filename invoices.pdf] [-search text]
-List the document and filter depending on options
+- Document management with SQLite database
+- File encryption/decryption
+- Text extraction from documents
+- Inverted index for search
+- Command-line interface
+- Modern concurrent programming with Eio
 
-- add [-tags invoices,isp] /home/antoineb/documents/2025_invoice.pdf
-Add the new document to the database
-If the -tags options spécify tags associated to the document
+## Differences from Go Version
 
-- get [-tags invoices,isp] [-date 2025-01-13] [-output 2025_invoice.pdf] [-consult] id
-Get the document infos from id
-If the -tags option is set the document is set to the specific tags.
-The same for -date.
-The option -output will write the content of the document to the given file, it is the only way of viewing the actual document.
-The option -consult will open the current document with the default os program or the one specified for mime type in table consult_executable.
+This OCaml version is a simplified conversion that maintains the same architecture but uses OCaml libraries:
 
-- createdb
-Create the initial database use -db option to spécifier where
+- `eio` for modern concurrent I/O (replacing Lwt)
+- `sqlite3` for database access
+- `cmdliner` for CLI parsing
+- `mirage-crypto` for encryption
+- `yojson` for JSON handling
 
-- encrypt -key key_filename output_filename
-Encrypt database file (spécified by -db) to output_filename and use key_filename content as key if it exists or write to it with a new generated key if it doesn't exists.
+## Missing Features
 
-- decrypt -key key_filename input_filename
-Decrypt database to (-db) file using input_filename and use key from key_filename.
-```
+Some features are simplified or not yet implemented:
+
+- Advanced text extraction (OCR)
+- Snowball stemming algorithms
+- Some CLI options
+- Error handling improvements
+
+## License
+
+Same as the original Go project.
